@@ -207,6 +207,7 @@ class ConfigVerifier:
             api_headers = {
                 'Authorization': f'token {github_token}',
                 'Accept': 'application/vnd.github.v3+json',
+                'X-GitHub-Api-Version': '2026-03-10',
                 'User-Agent': 'RepoSwarm/1.0'
             }
 
@@ -230,7 +231,7 @@ class ConfigVerifier:
 
                 # Try without token to see if it's a public repo
                 print("Testing API access without token (for public repos)...")
-                api_response_no_auth = requests.get(api_url, timeout=10)
+                api_response_no_auth = requests.get(api_url, headers={'X-GitHub-Api-Version': '2026-03-10'}, timeout=10)
                 if api_response_no_auth.status_code == 200:
                     print("✅ Repository is public and accessible without authentication")
                     try:

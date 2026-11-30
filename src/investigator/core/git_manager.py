@@ -578,7 +578,8 @@ class GitRepositoryManager:
             import requests
             headers = {
                 'Authorization': f'token {self.github_token}',
-                'Accept': 'application/vnd.github.v3+json'
+                'Accept': 'application/vnd.github.v3+json',
+                'X-GitHub-Api-Version': '2026-03-10'
             }
             response = requests.get('https://api.github.com/user', headers=headers, timeout=10)
             
@@ -673,7 +674,8 @@ class GitRepositoryManager:
             import requests
             headers = {
                 'Authorization': f'token {self.github_token}',
-                'Accept': 'application/vnd.github.v3+json'
+                'Accept': 'application/vnd.github.v3+json',
+                'X-GitHub-Api-Version': '2026-03-10'
             }
             
             # Check repository permissions
