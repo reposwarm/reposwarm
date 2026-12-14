@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   unit-tests:
     runs-on: ubuntu-latest
@@ -16,18 +19,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - name: Set up uv and Python ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install dependencies
-        run: |
-          pip install -e ".[dev]"
+      - name: Install dependencies from uv.lock
+        run: uv sync --frozen --extra dev
 
       - name: Run unit tests
-        run: |
-          python -m pytest tests/unit/ -v --tb=short
+        run: uv run --frozen python -m pytest tests/unit/ -v --tb=short
 
   integration-tests:
     runs-on: ubuntu-latest
@@ -36,18 +37,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: '3.12'
 
-      - name: Install dependencies
-        run: |
-          pip install -e ".[dev]"
+      - name: Install dependencies from uv.lock
+        run: uv sync --frozen --extra dev
 
       - name: Run integration tests
-        run: |
-          python -m pytest tests/integration/ -v --tb=short
+        run: uv run --frozen python -m pytest tests/integration/ -v --tb=short
 
   changes:
     runs-on: ubuntu-latest
@@ -73,6 +72,24 @@ jobs:
             esac
           done <<< "$FILES"
           echo "code=$CODE_CHANGED" >> "$GITHUB_OUTPUT"
+
+  docker-build:
+    # PRs: build the image to prove it builds; never log in, never push.
+    needs: integration-tests
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          platforms: linux/amd64
+          tags: ghcr.io/reposwarm/worker:pr-${{ github.event.pull_request.number }}
+          cache-from: type=gha
 
   docker:
     needs: [integration-tests, changes]
@@ -102,3 +119,20 @@ jobs:
             ghcr.io/reposwarm/worker:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  ci:
+    # The single required check. Test jobs must succeed; only the
+    # docker/changes jobs may be skipped (they run on PR or on push, not both).
+    name: CI
+    if: always()
+    needs: [unit-tests, integration-tests, changes, docker-build, docker]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Gate
+        run: |
+          for r in "${{ needs.unit-tests.result }}" "${{ needs.integration-tests.result }}"; do
+            [ "$r" = success ] || { echo "test job result: $r"; exit 1; }
+          done
+          if ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}; then
+            echo "a job failed or was cancelled"; exit 1
+          fi
