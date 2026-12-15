@@ -556,6 +556,52 @@ def _read_arch_file_content(arch_file_path: str) -> str:
         return f"Error reading arch file: {str(e)}"
 
 
+def _is_inside(root: str, path: str) -> bool:
+    """True when path, with every symlink followed, stays inside root."""
+    root_real = os.path.realpath(root)
+    path_real = os.path.realpath(path)
+    return os.path.commonpath([root_real, path_real]) == root_real
+
+
+def _arch_file_name(repo_name) -> str:
+    """Return '<repo_name>.arch.md', or raise if repo_name is not one plain file name."""
+    from temporalio.exceptions import ApplicationError
+
+    name = repo_name if isinstance(repo_name, str) else ""
+    filename = f"{name}.arch.md"
+    if (
+        not name.strip()
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or len(filename.encode("utf-8")) > 255
+    ):
+        raise ApplicationError(f"unsafe repo_name for hub file: {repo_name!r}", non_retryable=True)
+    return filename
+
+
+def _arch_hub_entries(arch_files: list) -> list:
+    """Validate every repo_name before anything is written; skip entries with no name or content."""
+    entries = []
+    for arch_data in arch_files:
+        repo_name = arch_data.get("repo_name")
+        arch_content = arch_data.get("arch_file_content", "")
+        if not repo_name or not arch_content:
+            activity.logger.warning(f"Skipping empty architecture data for: {repo_name}")
+            continue
+        entries.append((_arch_file_name(repo_name), arch_content))
+    return entries
+
+
+def _hub_file_path(target_dir: str, filename: str) -> str:
+    """Join filename to target_dir and refuse a path that a symlink sends elsewhere."""
+    file_path = os.path.join(target_dir, filename)
+    if os.path.dirname(os.path.realpath(file_path)) != os.path.realpath(target_dir):
+        raise ValueError(f"hub file {filename!r} resolves outside {target_dir}")
+    return file_path
+
+
 async def _save_to_arch_hub_local(arch_files: list) -> dict:
     """Save architecture files to a local directory instead of git."""
     from investigator.core.config import Config
@@ -563,6 +609,8 @@ async def _save_to_arch_hub_local(arch_files: list) -> dict:
     local_path = Config.ARCH_HUB_LOCAL_PATH
     if not local_path:
         return {"status": "error", "message": "ARCH_HUB_LOCAL_PATH not set"}
+
+    entries = _arch_hub_entries(arch_files)
 
     os.makedirs(local_path, exist_ok=True)
 
@@ -574,14 +622,8 @@ async def _save_to_arch_hub_local(arch_files: list) -> dict:
         target_dir = local_path
 
     saved_files = []
-    for arch_data in arch_files:
-        repo_name = arch_data.get("repo_name")
-        arch_content = arch_data.get("arch_file_content", "")
-        if not repo_name or not arch_content:
-            continue
-
-        filename = f"{repo_name}.arch.md"
-        file_path = os.path.join(target_dir, filename)
+    for filename, arch_content in entries:
+        file_path = _hub_file_path(target_dir, filename)
         with open(file_path, 'w', encoding='utf-8') as f:
             f.write(arch_content)
         saved_files.append(filename)
@@ -641,6 +683,9 @@ async def save_to_arch_hub(arch_files: list) -> dict:
             "files_saved": []
         }
     
+    # Validate every repo_name before cloning, so a bad one fails fast and writes nothing
+    entries = _arch_hub_entries(arch_files)
+
     activity.logger.info(f"Starting to save architecture files to {Config.ARCH_HUB_REPO_NAME}")
     try:
         activity.heartbeat("start:save_to_arch_hub")
@@ -680,17 +725,8 @@ async def save_to_arch_hub(arch_files: list) -> dict:
             
             # Save each architecture file
             saved_files = []
-            for arch_data in arch_files:
-                repo_name = arch_data.get("repo_name")
-                arch_content = arch_data.get("arch_file_content", "")
-                
-                if not repo_name or not arch_content:
-                    activity.logger.warning(f"Skipping empty architecture data for: {repo_name}")
-                    continue
-                
-                # Create filename based on repo name
-                filename = f"{repo_name}.arch.md"
-                file_path = os.path.join(target_dir, filename)
+            for filename, arch_content in entries:
+                file_path = _hub_file_path(target_dir, filename)
                 
                 # Write the architecture content to file
                 with open(file_path, 'w', encoding='utf-8') as f:
@@ -1025,7 +1061,7 @@ async def analyze_with_claude_context(input_params: AnalyzeWithClaudeInput) -> A
             activity.logger.info(f"DEBUG: Full context_dict = {context_dict}")
             
             # Check if this step should be forced (bypass cache)
-            force_section = getattr(config_overrides, 'force_section', None) if config_overrides else None
+            force_section = config_overrides.get('force_section')
             should_force_this_step = force_section and (force_section == step_name or force_section == "__all__")
             
             if should_force_this_step:
@@ -1709,7 +1745,14 @@ async def write_analysis_result_activity(temp_dir: str, repo_path: str, final_an
         
         logger = logging.getLogger(__name__)
         file_manager = FileManager(logger)
-        
+
+        # The clone is untrusted: a symlinked arch-docs/ or arch file must not redirect the write
+        arch_docs = os.path.join(repo_path, "arch-docs")
+        arch_name = f"{file_manager.extract_repository_name_from_analysis(final_analysis)}-arch.md"
+        for path in (arch_docs, os.path.join(arch_docs, arch_name)):
+            if not _is_inside(repo_path, path):
+                raise ValueError(f"{path} resolves outside the repository")
+
         # Write final analysis to file
         arch_file_path = file_manager.write_analysis(repo_path, final_analysis)
         
@@ -1817,6 +1860,8 @@ async def read_dependencies_activity(repo_path: str) -> dict:
                     # Skip excluded files
                     if any(exclude in file_path.name for exclude in patterns["exclude"]):
                         continue
+                    if not _is_dependency_file_safe(repo_path, file_path):
+                        continue
                     
                     # Read file content
                     try:
@@ -1901,6 +1946,8 @@ async def read_dependencies_activity(repo_path: str) -> dict:
             for pattern in patterns["dev"]:
                 found_files = list(repo_path_obj.rglob(pattern))
                 for file_path in found_files:
+                    if not _is_dependency_file_safe(repo_path, file_path):
+                        continue
                     try:
                         with open(file_path, 'r', encoding='utf-8') as f:
                             content = f.read()
@@ -1952,6 +1999,18 @@ async def read_dependencies_activity(repo_path: str) -> dict:
             "raw_dependencies": {},
             "message": f"Error: {str(e)}"
         }
+
+
+def _is_dependency_file_safe(repo_path: str, file_path) -> bool:
+    """Only read regular files whose real path is inside the clone.
+
+    A symlink in an analysed repo could otherwise point at any file the worker
+    can read (credentials, /proc/self/environ) and send it to the model.
+    """
+    if not _is_inside(repo_path, str(file_path)):
+        activity.logger.warning(f"Skipping dependency file that resolves outside the repository: {file_path}")
+        return False
+    return os.path.isfile(file_path)
 
 
 def _format_dependencies_for_prompt(dependencies: dict) -> str:
