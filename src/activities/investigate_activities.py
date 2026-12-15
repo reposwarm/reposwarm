@@ -960,7 +960,10 @@ async def save_prompt_context_activity(context_dict: dict,
         # Real file text for this step, under the PROMPT_FILES_MAX_CHARS budget
         from investigator.core.file_contents import build_files_section
         repo_path = context_dict.get('repo_path')
-        files_section = build_files_section(repo_path, context_dict.get('step_name', '')) if repo_path else ""
+        # A worker thread, not the event loop: reading and masking files is CPU and
+        # disk work, and other runs on this worker must not wait for it.
+        files_section = (await asyncio.to_thread(build_files_section, repo_path, context_dict.get('step_name', ''))
+                         if repo_path else "")
         if files_section:
             activity.logger.info(f"Adding {len(files_section)} characters of file contents for step "
                                  f"{context_dict.get('step_name')}")

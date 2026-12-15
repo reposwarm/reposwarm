@@ -535,3 +535,272 @@ def test_token_across_the_read_window_is_masked_whole(tmp_path):
     section = fc.build_files_section(str(tmp_path), "APIs", max_chars=24000)
 
     assert "ghp_a1" not in section
+
+
+# --- Round 3: timing, time bound, event loop ------------------------------------------------------
+
+HOSTILE = {
+    "newlines after one char": "x" + "\n" * 24500,
+    "space newline": " \n" * 12250,
+    "PASSWORD run": "PASSWORD" * 3060,
+    "PASSWORD lines": ("PASSWORD" * 8 + "\n") * 376,
+    "PASSWORD then spaces": ("PASSWORD" + " " * 9 + "\n") * 1361,
+    "password words": "password" * 3060,
+    "password = quote": "password = '" * 2040,
+    "sk- run": "sk-" * 8166,
+    "eyJ run": "eyJ" * 8166,
+    "eyJ dotted": ("eyJ" + "a" * 20 + ".") * 1020,
+    "base64 run": "aB3/" * 6125,
+    "AKIA run": "AKIA" * 6125,
+    "scheme run": "://a:" * 4900,
+    "scheme long user": ("://" + "u" * 100 + ":") * 235,
+    "tabs": "\t" * 24500,
+    "s. run": "s." * 12250,
+    "hvs. run": "hvs." * 6125,
+    "export run": "export " * 3500,
+    "mixed whitespace": "\t \n\r" * 6125,
+    "TOKEN= run": "TOKEN=" * 4083,
+}
+
+
+@pytest.mark.parametrize("family", sorted(HOSTILE))
+def test_masking_is_fast_on_hostile_text(family):
+    import time
+    text = HOSTILE[family]
+    start = time.perf_counter()
+    fc.mask_tokens(text)
+    assert time.perf_counter() - start < 0.5, family
+
+
+@pytest.mark.parametrize("family", sorted(HOSTILE))
+def test_a_section_of_hostile_files_is_fast(tmp_path, family):
+    import time
+    for i in range(6):
+        _write(tmp_path, f"src/h{i}.py", HOSTILE[family])
+    start = time.perf_counter()
+    section = fc.build_files_section(str(tmp_path), "APIs", max_chars=24000)
+    assert time.perf_counter() - start < 0.5, family
+    assert len(section) <= 24000
+
+
+def test_testers_three_file_case_end_to_end(tmp_path):
+    """package.json plus 3 files of one character and 30,000 newlines: was 77 s for one section."""
+    import time
+    _write(tmp_path, "package.json", '{"name": "redos"}\n')
+    for i in range(3):
+        _write(tmp_path, f"f{i}.js", "x" + "\n" * 30000)
+    start = time.perf_counter()
+    section = fc.build_files_section(str(tmp_path), "APIs")
+    assert time.perf_counter() - start < 0.5
+    assert "package.json" in section
+
+
+def test_slow_section_ends_as_no_file_text_with_a_log_line(repo, caplog):
+    import logging
+    caplog.set_level(logging.WARNING)
+
+    assert fc.build_files_section(str(repo), "APIs", max_chars=24000, time_limit=-1) == ""
+    assert any("sending the file tree only for this section" in r.getMessage() for r in caplog.records)
+
+
+async def test_file_work_runs_off_the_event_loop(tmp_path, monkeypatch):
+    """A slow build must not stall the worker's event loop (other runs share it)."""
+    import asyncio
+    import time
+    from temporalio.testing import ActivityEnvironment
+    from activities import investigate_activities as ia
+    from investigator.core import file_contents
+    monkeypatch.setenv("PROMPT_CONTEXT_STORAGE", "file")
+    monkeypatch.setenv("PROMPT_CONTEXT_STORAGE_DIR", str(tmp_path / "storage"))
+
+    def slow_build(repo_path, step_name):
+        time.sleep(0.6)
+        return ""
+    monkeypatch.setattr(file_contents, "build_files_section", slow_build)
+    ticks = []
+
+    async def ticker():
+        for _ in range(10):
+            ticks.append(time.monotonic())
+            await asyncio.sleep(0.05)
+
+    ctx = {"repo_name": "demo", "step_name": "APIs", "prompt_version": "1", "context_reference_keys": [],
+           "repo_path": str(tmp_path)}
+    await asyncio.gather(ActivityEnvironment().run(ia.save_prompt_context_activity, ctx, "p {repo_structure}", "tree"),
+                         ticker())
+
+    assert len(ticks) == 10 and ticks[-1] - ticks[0] < 0.59  # the ticker kept running during the sleep
+
+
+# --- Round 3: credential names, contents and shapes -----------------------------------------------
+
+@pytest.mark.parametrize("rel", [
+    ".my.cnf", ".mylogin.cnf", "admin.conf", "etc/kubernetes/admin.conf", "pip.conf", "pip.ini",
+    ".yarnrc.yml", ".yarnrc", "vault-token", "token.txt", "github_token", "deploy/registry-token",
+    "creds.json", "aws_creds.txt", "sa-key.json", "gcp-sa-key.json", "my-sa-key.json",
+    "firebase-adminsdk-x1y2z.json", ".ssh2/authorized_keys", "authorized_keys", "AuthKey_ABC123.p8",
+])
+def test_round3_credential_names_are_skipped(rel):
+    assert fc.skip_reason(rel) == "secret"
+
+
+@pytest.mark.parametrize("rel", [
+    "credentials.py", "secret_service.ts", "secrets_manager.py", "password_reset.go", "docker/config.py",
+    "src/docker/config.ts", "auth/token.py", "keys.py", "src/env.ts", "docs/secrets.md",
+    "docs/credentials.md", "docs/password-policy.md", "docs/token.md", "src/tokenizer.py", "tokens.ts",
+    "salt.json", "usa.json", "config.json", "package.json",
+])
+def test_ordinary_files_stay(rel):
+    assert fc.skip_reason(rel) is None
+
+
+@pytest.mark.parametrize("name, text", [
+    ("docker/config.json", '{"auths": {"registry.example.com": {"auth": "dXNlcjpwYXNz"}}}'),
+    ("cluster.yaml", "users:\n- name: admin\n  user:\n    client-key-data: LS0tLS1CRUdJTg==\n"),
+    ("cluster2.yaml", "users:\n- user:\n    client-certificate-data: LS0tLS1CRUdJTg==\n"),
+])
+def test_credential_contents_are_skipped(tmp_path, name, text):
+    _write(tmp_path, name, text + "\nmarker-credential-text\n")
+    _write(tmp_path, "app.py", "print('ok')\n")
+
+    section = fc.build_files_section(str(tmp_path), "APIs", max_chars=24000)
+
+    assert "marker-credential-text" not in section and "1 secret" in section
+
+
+@pytest.mark.parametrize("text, secret", [
+    ("DATABASE_URL=postgres://app:pw-Str0ng@db:5432/app", "pw-Str0ng"),
+    ("index-url = https://user:hunter2pass@pypi.example.com/simple", "hunter2pass"),
+    ("url: 'mysql://root:r00tpw@localhost'", "r00tpw"),
+    ("VAULT_TOKEN_VALUE hvs.CAESIJlkajsdfoiu23rjlkasdfjlkasdf", "hvs.CAESIJlkajsdfoiu23rjlkasdfjlkasdf"),
+    ("token hvb.AAAAAQJlkajsdfoiu23rjlkasdfjlk", "hvb.AAAAAQJlkajsdfoiu23rjlkasdfjlk"),
+    ("old vault s.Abcdefghijklmnopqrstuvwx here", "s.Abcdefghijklmnopqrstuvwx"),
+    ("auth = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U'",
+     "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"),
+])
+def test_round3_shapes_are_masked(text, secret):
+    assert secret not in fc.mask_tokens(text)
+
+
+@pytest.mark.parametrize("text", [
+    "API_KEY_HEADER=X-Api-Key", "TOKEN_URL=https://auth.example.com/token", "SECRET_NAME=prod-db",
+    "PASSWORD_MIN_LENGTH=8", "url = 'https://example.com/path'", "return obj.s.value",
+    "postgres://localhost:5432/app",
+])
+def test_round3_plain_values_are_not_masked(text):
+    assert fc.mask_tokens(text) == text
+
+
+# --- Round 3 attack pass: what the fresh helper broke ---------------------------------------------
+
+@pytest.mark.parametrize("text, secret", [
+    ("db:\n  password: FAKEyamlpw1\n", "FAKEyamlpw1"),
+    ("oauth:\n  client-secret: FAKEclientsecret2\n", "FAKEclientsecret2"),
+    ("spring.datasource.password=FAKEspring3", "FAKEspring3"),
+    ("    environment:\n      - POSTGRES_PASSWORD=FAKEcompose4\n", "FAKEcompose4"),
+    ("//registry.npmjs.org/:_authToken=FAKEnpm5-1111-2222-3333-444455556666", "FAKEnpm5-1111-2222-3333-444455556666"),
+    ("[s3]\nsecret_access_key = FAKErclone6\n", "FAKErclone6"),
+    ("storePassword=FAKEstore7", "FAKEstore7"),
+    ("DB_PASS=FAKEdbpass8", "FAKEdbpass8"),
+    ("APP_KEY=base64:FAKEappkey9abc", "base64:FAKEappkey9abc"),
+    ("ENCRYPTION_KEY=FAKEenc10abcdef", "FAKEenc10abcdef"),
+    ("REDIS_URL=redis://:FAKEredis11@cache:6379", "FAKEredis11"),
+    ("url: mysql://root:FAKE@pw12@db/app", "FAKE@pw12"),
+    ("jdbc:postgresql://db/app?user=app&password=FAKEjdbc13", "FAKEjdbc13"),
+    ("Server=db;User Id=sa;Password=FAKEado14xyz;", "FAKEado14xyz"),
+    ("headers = {'Authorization': 'Basic RkFLRWJhc2ljMTU6cHc='}", "RkFLRWJhc2ljMTU6cHc="),
+    ("curl -H 'Authorization: Bearer FAKEbearer16abcdefgh' https://x", "FAKEbearer16abcdefgh"),
+    ("DefaultEndpointsProtocol=https;AccountName=x;AccountKey=RkFLRWF6dXJlMTc=abcdefgh;", "RkFLRWF6dXJlMTc=abcdefgh"),
+    ("tok = 'ya29.FAKEgoogle18abcdefghijklmnop'", "ya29.FAKEgoogle18abcdefghijklmnop"),
+    ("k = 'SG.FAKEsendgrid19abcd.FAKEsendgrid19efghijk'", "SG.FAKEsendgrid19abcd.FAKEsendgrid19efghijk"),
+    ("HF = 'hf_FAKEhuggingface20abcdefghijklmnop'", "hf_FAKEhuggingface20abcdefghijklmnop"),
+    ("hook = 'https://hooks.slack.com/services/T000FAKE/B000FAKE/FAKEslack21xyz'", "FAKEslack21xyz"),
+    ("curl -u admin:FAKEcurl22 https://x", "FAKEcurl22"),
+    ("KEY = 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQFAKErsa23'", "FAKErsa23"),
+    ("SECRET=" + "FAKE" + "a" * 600 + "TAIL24", "TAIL24"),
+    ("PASSWORD=FAKEpw#hash25", "hash25"),
+    ("token: k8s-aws-v1.FAKEeks26abcdefghijklmnopqrstuv", "FAKEeks26"),
+])
+def test_attack_pass_values_are_masked(text, secret):
+    assert secret not in fc.mask_tokens(text)
+
+
+@pytest.mark.parametrize("text", [
+    "TOKEN_ALGORITHM=HS256", "PASSWORD_HASHER=argon2", "SECRETS_DIR=/run/secrets", "SECRET_BACKEND=vault",
+    "API_KEY_LOCATION=header", "TOKENIZER=cl100k_base", "SECRET_KEY = os.environ['SECRET_KEY']",
+    "API_KEY=${API_KEY}", "password: str", "  token: string", "tokenizer = 'gpt2-medium'",
+    "BYPASS_CACHE=true", "risk-assessment-service-deployment-prod-eu-west", "password = request.form['password']",
+    "TOKEN_LIFETIME=1hour", "api_key_env = 'OPENAI_API_KEY'",
+])
+def test_attack_pass_plain_values_are_not_masked(text):
+    assert fc.mask_tokens(text) == text
+
+
+@pytest.mark.parametrize("rel", [
+    "kubeconfig.go", "pkg/kubeconfig.py", "src/kubeconfigLoader.ts", ".azure-pipelines/build.yml",
+    "scripts/fetch-secrets.sh", "templates/password_reset.html", "styles/password-strength.css",
+    "i18n/sa.json", "data/sa-regions.json", "src/env.ts",
+])
+def test_attack_pass_ordinary_files_stay(rel):
+    assert fc.skip_reason(rel) is None
+
+
+@pytest.mark.parametrize("rel", ["env.production", "config/env.prod", ".flaskenv", "local.settings.json",
+                                 "deploy_key", "netrc", "my.cnf", "rclone.conf"])
+def test_attack_pass_credential_names_are_skipped(rel):
+    assert fc.skip_reason(rel) == "secret"
+
+
+@pytest.mark.parametrize("text", [
+    "apiVersion: v1\nkind: Secret\nmetadata:\n  name: tls\ndata:\n  tls.key: RkFLRQ==\n",
+    "-----begin private key-----\nRkFLRQ==\n",
+])
+def test_attack_pass_contents_are_skipped(tmp_path, text):
+    _write(tmp_path, "k8s/app.yaml", text + "marker-credential-text\n")
+    _write(tmp_path, "app.py", "print('ok')\n")
+
+    assert "marker-credential-text" not in fc.build_files_section(str(tmp_path), "APIs", max_chars=24000)
+
+
+def test_a_deep_tree_is_cut_at_the_depth_limit(tmp_path):
+    import time
+    p = tmp_path
+    for _ in range(300):
+        p = p / "d"
+        _write(p, "x.py", "print(1)\n")
+    start = time.perf_counter()
+    section = fc.build_files_section(str(tmp_path), "APIs", max_chars=24000)
+    assert time.perf_counter() - start < 0.5
+    assert "too deep" in section
+
+
+def test_long_paths_are_left_out(tmp_path):
+    _write(tmp_path, "/".join(["a-" * 40 + "a"] * 6) + "/x.py", "print('long')\n")
+    _write(tmp_path, "app.py", "print('ok')\n")
+
+    section = fc.build_files_section(str(tmp_path), "APIs", max_chars=24000)
+
+    assert "print('long')" not in section and "long path" in section
+
+
+def test_ordering_checks_the_clock(monkeypatch):
+    with pytest.raises(fc._OutOfTime):
+        fc.order_files([f"src/a{i}.py" for i in range(1000)], "APIs", deadline=0.0)
+
+
+def test_files_opened_per_section_are_capped(tmp_path, monkeypatch):
+    monkeypatch.setattr(fc, "MAX_READS", 5)
+    for i in range(20):
+        _write(tmp_path, f"src/g{i}.py", "// DO NOT EDIT\nx = 1\n")
+    _write(tmp_path, "src/zz.py", "print('late')\n")
+
+    section = fc.build_files_section(str(tmp_path), "APIs", max_chars=24000)
+
+    assert "print('late')" not in section
+
+
+def test_the_time_warning_shows_fractions(repo, caplog):
+    import logging
+    caplog.set_level(logging.WARNING)
+    fc.build_files_section(str(repo), "APIs", max_chars=24000, time_limit=-0.5)
+    assert any("took over -0.5s" in r.getMessage() for r in caplog.records)
