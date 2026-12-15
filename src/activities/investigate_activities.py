@@ -1,5 +1,6 @@
 from temporalio import activity
 import os
+import stat
 import sys
 import json
 import asyncio
@@ -563,10 +564,14 @@ def _is_inside(root: str, path: str) -> bool:
     return os.path.commonpath([root_real, path_real]) == root_real
 
 
+def _non_retryable(message: str):
+    """An activity error Temporal must not retry: the input will not change on retry."""
+    from temporalio.exceptions import ApplicationError
+    return ApplicationError(message, non_retryable=True)
+
+
 def _arch_file_name(repo_name) -> str:
     """Return '<repo_name>.arch.md', or raise if repo_name is not one plain file name."""
-    from temporalio.exceptions import ApplicationError
-
     name = repo_name if isinstance(repo_name, str) else ""
     filename = f"{name}.arch.md"
     if (
@@ -577,7 +582,7 @@ def _arch_file_name(repo_name) -> str:
         or "\x00" in name
         or len(filename.encode("utf-8")) > 255
     ):
-        raise ApplicationError(f"unsafe repo_name for hub file: {repo_name!r}", non_retryable=True)
+        raise _non_retryable(f"unsafe repo_name for hub file: {repo_name!r}")
     return filename
 
 
@@ -598,8 +603,20 @@ def _hub_file_path(target_dir: str, filename: str) -> str:
     """Join filename to target_dir and refuse a path that a symlink sends elsewhere."""
     file_path = os.path.join(target_dir, filename)
     if os.path.dirname(os.path.realpath(file_path)) != os.path.realpath(target_dir):
-        raise ValueError(f"hub file {filename!r} resolves outside {target_dir}")
+        raise _non_retryable(f"hub file {filename!r} resolves outside {target_dir}")
     return file_path
+
+
+def _hub_target_dir(root: str, files_dir: str) -> str:
+    """Create and return root/files_dir, refusing a files dir that a symlink sends outside root.
+
+    A link to another directory inside root is allowed.
+    """
+    target_dir = os.path.join(root, files_dir) if files_dir else root
+    if not _is_inside(root, target_dir):
+        raise _non_retryable(f"hub files dir {files_dir!r} resolves outside {root}")
+    os.makedirs(target_dir, exist_ok=True)
+    return target_dir
 
 
 async def _save_to_arch_hub_local(arch_files: list) -> dict:
@@ -615,11 +632,7 @@ async def _save_to_arch_hub_local(arch_files: list) -> dict:
     os.makedirs(local_path, exist_ok=True)
 
     # Determine target dir (with optional ARCH_HUB_FILES_DIR subdirectory)
-    if Config.ARCH_HUB_FILES_DIR:
-        target_dir = os.path.join(local_path, Config.ARCH_HUB_FILES_DIR)
-        os.makedirs(target_dir, exist_ok=True)
-    else:
-        target_dir = local_path
+    target_dir = _hub_target_dir(local_path, Config.ARCH_HUB_FILES_DIR)
 
     saved_files = []
     for filename, arch_content in entries:
@@ -716,12 +729,7 @@ async def save_to_arch_hub(arch_files: list) -> dict:
                 pass
             
             # Determine the target directory for architecture files
-            if Config.ARCH_HUB_FILES_DIR:
-                target_dir = os.path.join(repo_dir, Config.ARCH_HUB_FILES_DIR)
-                # Create the directory if it doesn't exist
-                os.makedirs(target_dir, exist_ok=True)
-            else:
-                target_dir = repo_dir
+            target_dir = _hub_target_dir(repo_dir, Config.ARCH_HUB_FILES_DIR)
             
             # Save each architecture file
             saved_files = []
@@ -876,6 +884,8 @@ async def save_to_arch_hub(arch_files: list) -> dict:
             raise
         except Exception as e:
             activity.logger.error(f"Failed to save architecture files: {str(e)}")
+            if getattr(e, "non_retryable", False):
+                raise
             # Raise exception to properly signal activity failure to Temporal
             raise Exception(f"Failed to save architecture files: {str(e)}") from e 
 
@@ -1751,7 +1761,7 @@ async def write_analysis_result_activity(temp_dir: str, repo_path: str, final_an
         arch_name = f"{file_manager.extract_repository_name_from_analysis(final_analysis)}-arch.md"
         for path in (arch_docs, os.path.join(arch_docs, arch_name)):
             if not _is_inside(repo_path, path):
-                raise ValueError(f"{path} resolves outside the repository")
+                raise _non_retryable(f"{path} resolves outside the repository; refusing to write the analysis there")
 
         # Write final analysis to file
         arch_file_path = file_manager.write_analysis(repo_path, final_analysis)
@@ -1765,6 +1775,8 @@ async def write_analysis_result_activity(temp_dir: str, repo_path: str, final_an
         
     except Exception as e:
         activity.logger.error(f"Failed to write analysis result: {str(e)}")
+        if getattr(e, "non_retryable", False):
+            raise
         raise Exception(f"Failed to write analysis result: {str(e)}") from e
 
 
@@ -1860,13 +1872,12 @@ async def read_dependencies_activity(repo_path: str) -> dict:
                     # Skip excluded files
                     if any(exclude in file_path.name for exclude in patterns["exclude"]):
                         continue
-                    if not _is_dependency_file_safe(repo_path, file_path):
-                        continue
                     
                     # Read file content
                     try:
-                        with open(file_path, 'r', encoding='utf-8') as f:
-                            content = f.read()
+                        content = _read_dependency_file(repo_path, file_path)
+                        if content is None:
+                            continue
                         
                         # Get relative path from repo root
                         relative_path = "/" + str(file_path.relative_to(repo_path_obj))
@@ -1946,11 +1957,10 @@ async def read_dependencies_activity(repo_path: str) -> dict:
             for pattern in patterns["dev"]:
                 found_files = list(repo_path_obj.rglob(pattern))
                 for file_path in found_files:
-                    if not _is_dependency_file_safe(repo_path, file_path):
-                        continue
                     try:
-                        with open(file_path, 'r', encoding='utf-8') as f:
-                            content = f.read()
+                        content = _read_dependency_file(repo_path, file_path)
+                        if content is None:
+                            continue
                         
                         relative_path = "/" + str(file_path.relative_to(repo_path_obj))
                         dev_deps.append({
@@ -2001,16 +2011,37 @@ async def read_dependencies_activity(repo_path: str) -> dict:
         }
 
 
-def _is_dependency_file_safe(repo_path: str, file_path) -> bool:
-    """Only read regular files whose real path is inside the clone.
+def _read_dependency_file(repo_path: str, file_path) -> Optional[str]:
+    """Return the text of a regular file inside the clone, or None.
 
     A symlink in an analysed repo could otherwise point at any file the worker
-    can read (credentials, /proc/self/environ) and send it to the model.
+    can read (credentials, /proc/self/environ) and send it to the model. The
+    file is opened first and the open descriptor is checked, so swapping a path
+    component for a link between the check and the read does not help.
     """
-    if not _is_inside(repo_path, str(file_path)):
+    root = os.path.realpath(repo_path)
+    real = os.path.realpath(file_path)
+    if os.path.commonpath([root, real]) != root:
         activity.logger.warning(f"Skipping dependency file that resolves outside the repository: {file_path}")
-        return False
-    return os.path.isfile(file_path)
+        return None
+    try:
+        # O_NOFOLLOW: the resolved path must not have become a link; O_NONBLOCK: never hang on a FIFO
+        fd = os.open(real, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError as e:
+        activity.logger.warning(f"Skipping dependency file {file_path}: {e}")
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        # shortcut: /proc is Linux-only (the worker image); elsewhere only the last component is guarded by O_NOFOLLOW
+        fd_link = f"/proc/self/fd/{fd}"
+        if os.path.islink(fd_link) and os.path.commonpath([root, os.readlink(fd_link)]) != root:
+            activity.logger.warning(f"Skipping dependency file that resolves outside the repository: {file_path}")
+            return None
+        with os.fdopen(os.dup(fd), 'r', encoding='utf-8') as f:
+            return f.read()
+    finally:
+        os.close(fd)
 
 
 def _format_dependencies_for_prompt(dependencies: dict) -> str:
