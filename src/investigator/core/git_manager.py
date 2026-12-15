@@ -3,11 +3,23 @@ Git repository management for the Claude Investigator.
 """
 
 import os
+import re
 import shutil
 import subprocess
-import tempfile
-from urllib.parse import urlparse, urlunparse, quote
+from urllib.parse import urlparse, urlunparse
 from .utils import Utils
+
+_HOST_RE = re.compile(r'^[a-z0-9.-]+$')
+_CODECOMMIT_HOST_RE = re.compile(r'^git-codecommit(-fips)?\.[a-z0-9-]+\.amazonaws\.com(\.cn)?$')
+
+# Credential helper for one git command. It reads the secret from the child's
+# environment, so the token is never in argv, a config value or a file.
+_ENV_USER = 'REPOSWARM_GIT_USERNAME'
+_ENV_PASS = 'REPOSWARM_GIT_PASSWORD'
+_HELPER = (
+    '!f() { test "$1" = get || exit 0; '
+    f'printf "username=%s\\npassword=%s\\n" "${_ENV_USER}" "${_ENV_PASS}"; }}; f'
+)
 
 
 class GitRepositoryManager:
@@ -23,6 +35,9 @@ class GitRepositoryManager:
         self.bitbucket_username = os.getenv('BITBUCKET_USERNAME')
         self.bitbucket_app_password = os.getenv('BITBUCKET_APP_PASSWORD')
         self.azure_devops_pat = os.getenv('AZURE_DEVOPS_PAT')
+        # Self-hosted GitLab / Bitbucket: the exact host that may get the token.
+        self.gitlab_host = (os.getenv('GITLAB_HOST') or '').strip().lower().rstrip('.') or None
+        self.bitbucket_host = (os.getenv('BITBUCKET_HOST') or '').strip().lower().rstrip('.') or None
 
         if self.github_token:
             self.logger.debug("GitHub token found in environment")
@@ -35,57 +50,57 @@ class GitRepositoryManager:
         if self.azure_devops_pat:
             self.logger.debug("Azure DevOps PAT found in environment")
     
+    @staticmethod
+    def _https_host(url: str) -> str | None:
+        """
+        Return the lower-case host of an https URL, or None.
+
+        Only https gets credentials (no tokens in clear text, none for ssh,
+        scp-style or local paths). Hosts with characters outside a DNS name
+        are refused so that Python and git cannot disagree about the host.
+        """
+        try:
+            parsed = urlparse(url or '')
+            host = parsed.hostname
+            parsed.port  # raises ValueError on a bad port
+        except ValueError:
+            return None
+        if parsed.scheme != 'https' or not host or not _HOST_RE.match(host):
+            return None
+        return host.rstrip('.')
+
+    def _provider_for_url(self, url: str) -> str | None:
+        """Name the provider whose credentials belong to this URL's exact host."""
+        host = self._https_host(url)
+        if not host:
+            return None
+        if _CODECOMMIT_HOST_RE.match(host):
+            return 'codecommit'
+        if host == 'github.com':
+            return 'github'
+        if host in ('gitlab.com', self.gitlab_host):
+            return 'gitlab'
+        if host in ('bitbucket.org', self.bitbucket_host):
+            return 'bitbucket'
+        if host == 'dev.azure.com' or host.endswith('.visualstudio.com'):
+            return 'azure'
+        return None
+
     def _is_codecommit_url(self, url: str) -> bool:
-        """
-        Check if a URL is a CodeCommit repository URL.
-
-        Args:
-            url: Repository URL to check
-
-        Returns:
-            True if URL is a CodeCommit URL, False otherwise
-        """
-        return 'git-codecommit' in url and 'amazonaws.com' in url
+        """True if the URL's host is a CodeCommit git endpoint."""
+        return self._provider_for_url(url) == 'codecommit'
 
     def _is_gitlab_url(self, url: str) -> bool:
-        """
-        Check if a URL is a GitLab repository URL.
-
-        Args:
-            url: Repository URL to check
-
-        Returns:
-            True if URL is a GitLab URL, False otherwise
-        """
-        parsed = urlparse(url)
-        hostname = parsed.hostname or ''
-        return 'gitlab.com' in url or 'gitlab.' in hostname
+        """True if the URL's host is gitlab.com or GITLAB_HOST."""
+        return self._provider_for_url(url) == 'gitlab'
 
     def _is_bitbucket_url(self, url: str) -> bool:
-        """
-        Check if a URL is a Bitbucket repository URL.
-
-        Args:
-            url: Repository URL to check
-
-        Returns:
-            True if URL is a Bitbucket URL, False otherwise
-        """
-        parsed = urlparse(url)
-        hostname = parsed.hostname or ''
-        return 'bitbucket.org' in url or 'bitbucket.' in hostname
+        """True if the URL's host is bitbucket.org or BITBUCKET_HOST."""
+        return self._provider_for_url(url) == 'bitbucket'
 
     def _is_azure_devops_url(self, url: str) -> bool:
-        """
-        Check if a URL is an Azure DevOps repository URL.
-
-        Args:
-            url: Repository URL to check
-
-        Returns:
-            True if URL is an Azure DevOps URL, False otherwise
-        """
-        return 'dev.azure.com' in url or 'visualstudio.com' in url
+        """True if the URL's host is dev.azure.com or <org>.visualstudio.com."""
+        return self._provider_for_url(url) == 'azure'
 
     def _sanitize_url_for_logging(self, url: str) -> str:
         """
@@ -167,9 +182,8 @@ class GitRepositoryManager:
         """
         Clone a repository or update it if it already exists.
         
-        Uses git credential helper to inject authentication — credentials
-        are never embedded in URLs, preventing leakage in logs, error
-        messages, process listings, and workflow history.
+        Credentials are handed to each git command through its environment
+        (see _git_auth_env): never in URLs, argv, files or global git config.
         
         Args:
             repo_location: URL or path to the repository
@@ -178,111 +192,77 @@ class GitRepositoryManager:
         Returns:
             Path to the repository
         """
-        # Set up credential helper (creds stay out of URLs)
-        cred_path = None
-        if repo_location.startswith(('http://', 'https://')):
-            cred_path = self._write_credential_store(repo_location)
-            if cred_path:
-                self._configure_git_credential_helper(cred_path)
-
-        try:
-            if self._is_existing_repo(target_dir):
-                result = self._update_repository(target_dir, repo_location)
-            else:
-                result = self._clone_repository(repo_location, target_dir)
-            return result
-        finally:
-            if cred_path:
-                self._cleanup_credential_store(cred_path)
+        if self._is_existing_repo(target_dir):
+            return self._update_repository(target_dir, repo_location)
+        return self._clone_repository(repo_location, target_dir)
     
     def _get_credentials_for_url(self, repo_url: str) -> tuple[str, str] | None:
         """
         Get the username and password for a repository URL based on provider.
 
+        The provider is chosen from the URL's exact https host only.
+
         Returns:
             Tuple of (username, password) or None if no credentials available.
         """
-        if self._is_codecommit_url(repo_url):
+        provider = self._provider_for_url(repo_url)
+        if provider == 'codecommit':
             if self.codecommit_username and self.codecommit_password:
                 return (self.codecommit_username, self.codecommit_password)
-        elif 'github.com' in repo_url:
+        elif provider == 'github':
             if self.github_token:
                 return ('x-access-token', self.github_token)
-        elif self._is_gitlab_url(repo_url):
+        elif provider == 'gitlab':
             if self.gitlab_token:
                 return ('oauth2', self.gitlab_token)
-        elif self._is_bitbucket_url(repo_url):
+        elif provider == 'bitbucket':
             if self.bitbucket_username and self.bitbucket_app_password:
                 return (self.bitbucket_username, self.bitbucket_app_password)
-        elif self._is_azure_devops_url(repo_url):
+        elif provider == 'azure':
             if self.azure_devops_pat:
                 return ('', self.azure_devops_pat)
         return None
 
-    def _write_credential_store(self, repo_url: str) -> str | None:
+    def _git_auth_env(self, repo_url: str) -> dict:
         """
-        Write a temporary git credential store file for the given repo URL.
+        Extra environment for one git command that may need credentials.
 
-        Credentials are stored in a temp file using the git credential store format:
-        https://user:pass@host — git reads this file instead of embedding creds in URLs.
+        Uses git's GIT_CONFIG_COUNT/KEY/VALUE so nothing is written to any
+        config file. The helper is scoped with credential.<origin>.helper to
+        the URL's own scheme://host[:port], so git asks it only for that host
+        (not after a redirect to another host). An empty helper first resets
+        any helper from the user's config for that host, so the token is not
+        handed to (or stored by) the user's own credential helpers.
 
         Returns:
-            Path to the temp credential file, or None if no credentials available.
+            Dict to merge into the child's environment; empty if no credentials.
         """
         creds = self._get_credentials_for_url(repo_url)
         if not creds:
-            return None
-
-        username, password = creds
+            return {}
         parsed = urlparse(repo_url)
-        host = parsed.hostname or ''
-
-        # Build credential store entry: protocol://user:pass@host
-        entry = f"{parsed.scheme}://{quote(username, safe='')}:{quote(password, safe='')}@{host}"
-
-        # Write to a secure temp file (fd-based, not world-readable)
-        fd, cred_path = tempfile.mkstemp(prefix='git-creds-', suffix='.store')
-        try:
-            os.write(fd, (entry + '\n').encode())
-        finally:
-            os.close(fd)
-        os.chmod(cred_path, 0o600)
-
-        provider = self._detect_provider_name(repo_url)
-        self.logger.debug(f"Configured git credential store for {provider}")
-        return cred_path
-
-    def _configure_git_credential_helper(self, cred_path: str, work_dir: str = None) -> None:
-        """Configure git to use the credential store file."""
-        cmd = ["git", "config", "--global", "credential.helper", f"store --file={cred_path}"]
-        subprocess.run(cmd, cwd=work_dir, check=True, capture_output=True)
-
-    def _cleanup_credential_store(self, cred_path: str) -> None:
-        """Securely remove the temporary credential store file and reset git config."""
-        try:
-            if cred_path and os.path.exists(cred_path):
-                os.remove(cred_path)
-            # Reset credential helper to avoid stale references
-            subprocess.run(
-                ["git", "config", "--global", "--unset", "credential.helper"],
-                capture_output=True
-            )
-        except Exception as e:
-            self.logger.debug(f"Credential cleanup note: {e}")
+        origin = f"https://{parsed.hostname}" + (f":{parsed.port}" if parsed.port else '')
+        key = f"credential.{origin}.helper"
+        base = int(os.environ.get('GIT_CONFIG_COUNT') or 0)
+        env = {
+            f'GIT_CONFIG_KEY_{base}': key, f'GIT_CONFIG_VALUE_{base}': '',
+            f'GIT_CONFIG_KEY_{base + 1}': key, f'GIT_CONFIG_VALUE_{base + 1}': _HELPER,
+            'GIT_CONFIG_COUNT': str(base + 2),
+            _ENV_USER: creds[0],
+            _ENV_PASS: creds[1],
+        }
+        self.logger.debug(f"Using {self._detect_provider_name(repo_url)} credentials for {origin}")
+        return env
 
     def _detect_provider_name(self, url: str) -> str:
         """Return a human-readable provider name for logging (no secrets)."""
-        if self._is_codecommit_url(url):
-            return "CodeCommit"
-        if 'github.com' in url:
-            return "GitHub"
-        if self._is_gitlab_url(url):
-            return "GitLab"
-        if self._is_bitbucket_url(url):
-            return "Bitbucket"
-        if self._is_azure_devops_url(url):
-            return "Azure DevOps"
-        return "unknown"
+        return {
+            'codecommit': "CodeCommit",
+            'github': "GitHub",
+            'gitlab': "GitLab",
+            'bitbucket': "Bitbucket",
+            'azure': "Azure DevOps",
+        }.get(self._provider_for_url(url) or '', "unknown")
 
     def _sanitize_error_message(self, error_msg: str) -> str:
         """
@@ -311,8 +291,8 @@ class GitRepositoryManager:
     def _update_repository(self, repo_dir: str, repo_location: str) -> str:
         """Update an existing repository with latest changes.
         
-        Authentication is handled by the git credential helper configured
-        in clone_or_update — no need to embed creds in remote URLs.
+        Credentials, if any, are chosen for the URL git will actually
+        contact (the origin remote), not for repo_location.
         """
         self.logger.info(f"Repository already exists at: {repo_dir}")
         try:
@@ -321,8 +301,9 @@ class GitRepositoryManager:
             self.logger.info("Pulling latest changes from remote repository")
 
             origin = repo.remotes.origin
-            origin.fetch()
-            origin.pull()
+            with repo.git.custom_environment(**self._git_auth_env(origin.url)):
+                origin.fetch()
+                origin.pull()
 
             self.logger.info(f"Repository successfully updated at: {repo_dir}")
             return repo_dir
@@ -340,8 +321,8 @@ class GitRepositoryManager:
     def _clone_repository(self, repo_location: str, target_dir: str) -> str:
         """Clone a new repository.
         
-        Authentication is handled by the git credential helper — the URL
-        passed here should be clean (no embedded credentials).
+        Credentials go to git through the child's environment only
+        (_git_auth_env); the URL passed here should have none embedded.
         """
         self._ensure_clean_directory(target_dir)
         
@@ -350,11 +331,12 @@ class GitRepositoryManager:
             safe_url = self._sanitize_url_for_logging(repo_location)
             self.logger.info(f"Cloning repository from: {safe_url}")
             
-            provider = self._detect_provider_name(repo_location)
-            if self._get_credentials_for_url(repo_location):
+            auth_env = self._git_auth_env(repo_location)
+            if auth_env:
+                provider = self._detect_provider_name(repo_location)
                 self.logger.info(f"Using {provider} authentication via credential helper")
             
-            git.Repo.clone_from(repo_location, target_dir)
+            git.Repo.clone_from(repo_location, target_dir, env=auth_env or None)
             self.logger.info(f"Repository successfully cloned to: {target_dir}")
             return target_dir
             
@@ -389,7 +371,7 @@ class GitRepositoryManager:
         """
         Perform a shallow clone as a fallback when normal clone fails due to resource constraints.
         
-        Authentication is handled by the git credential helper — URLs stay clean.
+        Credentials go to git through the child's environment only.
         """
         self.logger.info("Attempting shallow clone with depth=1 to reduce memory usage")
         self._ensure_clean_directory(target_dir)
@@ -407,12 +389,13 @@ class GitRepositoryManager:
         self.logger.debug(f"Shallow clone target: {safe_url}")
         
         try:
-            result = subprocess.run(
+            subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
                 timeout=600,
-                check=True
+                check=True,
+                env={**os.environ, **self._git_auth_env(repo_location)},
             )
             
             self.logger.info(f"Repository successfully shallow cloned to: {target_dir}")
@@ -432,10 +415,12 @@ class GitRepositoryManager:
         """
         Perform a minimal clone with aggressive optimizations for constrained environments.
         
-        Authentication is handled by the git credential helper.
+        Credentials go to git through the child's environment only.
         """
         self.logger.info("Attempting minimal clone with aggressive optimizations")
         os.makedirs(target_dir, exist_ok=True)
+        # Also needed by checkout: --filter=blob:none fetches the blobs lazily.
+        env = {**os.environ, **self._git_auth_env(repo_location)}
         
         try:
             subprocess.run(['git', 'init'], cwd=target_dir, check=True, capture_output=True)
@@ -461,17 +446,18 @@ class GitRepositoryManager:
                 'origin', 'HEAD'
             ]
             
-            result = subprocess.run(
+            subprocess.run(
                 fetch_cmd,
                 cwd=target_dir,
                 capture_output=True,
                 text=True,
                 timeout=600,
-                check=True
+                check=True,
+                env=env,
             )
             
             # Checkout the fetched branch
-            subprocess.run(['git', 'checkout', 'FETCH_HEAD'], cwd=target_dir, check=True)
+            subprocess.run(['git', 'checkout', 'FETCH_HEAD'], cwd=target_dir, check=True, env=env)
             
             self.logger.info(f"Repository successfully cloned with minimal strategy to: {target_dir}")
             return target_dir
@@ -507,9 +493,10 @@ class GitRepositoryManager:
         """
         Push changes to remote repository with proper authentication.
 
-        Uses git credential helper — credentials are never embedded in URLs.
+        Credentials go to git through the child's environment only; they are
+        never embedded in URLs or written to git config.
         """
-        cred_path = None
+        auth_env = {}
         try:
             # Get current remote URL
             result = subprocess.run(
@@ -522,17 +509,16 @@ class GitRepositoryManager:
                 safe_url = self._sanitize_url_for_logging(current_url)
                 self.logger.info(f"Current remote URL: {safe_url}")
 
-                # Set up credential helper for the push
-                cred_path = self._write_credential_store(current_url)
-                if cred_path:
-                    self._configure_git_credential_helper(cred_path)
+                auth_env = self._git_auth_env(current_url)
+                if auth_env:
                     provider = self._detect_provider_name(current_url)
                     self.logger.info(f"Using {provider} authentication via credential helper for push")
             
             # Perform the push
             push_result = subprocess.run(
                 ["git", "push", "origin", branch],
-                cwd=repo_dir, capture_output=True, text=True
+                cwd=repo_dir, capture_output=True, text=True,
+                env={**os.environ, **auth_env},
             )
             
             if push_result.returncode != 0:
@@ -557,9 +543,6 @@ class GitRepositoryManager:
                 "message": f"Push operation failed: {error_msg}",
                 "error": error_msg
             }
-        finally:
-            if cred_path:
-                self._cleanup_credential_store(cred_path)
     
     def validate_github_token(self) -> dict:
         """
@@ -654,7 +637,7 @@ class GitRepositoryManager:
         
         # Extract owner and repo from URL
         try:
-            if 'github.com' not in repo_url:
+            if self._provider_for_url(repo_url) != 'github':
                 return {
                     "status": "not_github",
                     "message": "Repository is not hosted on GitHub"
@@ -662,7 +645,7 @@ class GitRepositoryManager:
             
             # Parse GitHub URL to extract owner/repo
             # Handle both https://github.com/owner/repo and https://github.com/owner/repo.git
-            url_path = repo_url.replace('https://github.com/', '').replace('.git', '')
+            url_path = urlparse(repo_url).path.strip('/').removesuffix('.git')
             if '/' not in url_path:
                 return {
                     "status": "invalid_url",

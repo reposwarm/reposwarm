@@ -102,8 +102,8 @@ class TestCodeCommitCredentialHelper:
 
             assert creds == ('x-access-token', 'github-token')
 
-    def test_write_credential_store_creates_file(self):
-        """Test that credential store file is created with correct content."""
+    def test_git_auth_env_carries_credentials_unencoded(self):
+        """The helper hands git the raw values; nothing is URL-encoded or written to disk."""
         mock_logger = Mock()
 
         with patch.dict(os.environ, {
@@ -113,52 +113,21 @@ class TestCodeCommitCredentialHelper:
             manager = GitRepositoryManager(mock_logger)
             url = "https://git-codecommit.us-east-1.amazonaws.com/v1/repos/test-repo"
 
-            cred_path = manager._write_credential_store(url)
+            env = manager._git_auth_env(url)
 
-            try:
-                assert cred_path is not None
-                assert os.path.exists(cred_path)
-                # Credential file should be owner-readable only
-                mode = oct(os.stat(cred_path).st_mode)[-3:]
-                assert mode == '600'
-                # File content should have URL-encoded credentials
-                with open(cred_path) as f:
-                    content = f.read()
-                assert 'test-user' in content
-                assert 'test%2Fpass%3D' in content  # URL-encoded
-                assert 'git-codecommit.us-east-1.amazonaws.com' in content
-            finally:
-                if cred_path and os.path.exists(cred_path):
-                    os.remove(cred_path)
+            assert env['REPOSWARM_GIT_USERNAME'] == 'test-user'
+            assert env['REPOSWARM_GIT_PASSWORD'] == 'test/pass='
+            assert 'credential.https://git-codecommit.us-east-1.amazonaws.com.helper' in env.values()
 
-    def test_write_credential_store_returns_none_without_creds(self):
-        """Test that None is returned when no credentials are available."""
+    def test_git_auth_env_empty_without_creds(self):
+        """No credentials -> no extra environment."""
         mock_logger = Mock()
 
         with patch.dict(os.environ, {}, clear=True):
             manager = GitRepositoryManager(mock_logger)
             url = "https://git-codecommit.us-east-1.amazonaws.com/v1/repos/test-repo"
 
-            cred_path = manager._write_credential_store(url)
-
-            assert cred_path is None
-
-    def test_cleanup_credential_store_removes_file(self):
-        """Test that credential store file is cleaned up."""
-        mock_logger = Mock()
-
-        with patch.dict(os.environ, {
-            'CODECOMMIT_USERNAME': 'test-user',
-            'CODECOMMIT_PASSWORD': 'test-pass'
-        }):
-            manager = GitRepositoryManager(mock_logger)
-            url = "https://git-codecommit.us-east-1.amazonaws.com/v1/repos/test-repo"
-
-            cred_path = manager._write_credential_store(url)
-            assert os.path.exists(cred_path)
-
-            manager._cleanup_credential_store(cred_path)
-            assert not os.path.exists(cred_path)
+            assert manager._git_auth_env(url) == {}
 
 
 class TestCodeCommitPushAuthentication:
@@ -180,30 +149,24 @@ class TestCodeCommitPushAuthentication:
             get_url_result.returncode = 0
             get_url_result.stdout = "https://git-codecommit.us-east-1.amazonaws.com/v1/repos/test-repo\n"
 
-            # Mock credential helper config
-            config_result = Mock()
-            config_result.returncode = 0
-
             # Mock push response
             push_result = Mock()
             push_result.returncode = 0
             push_result.stdout = "Success"
             push_result.stderr = ""
 
-            # Mock unset config for cleanup
-            unset_result = Mock()
-            unset_result.returncode = 0
-
-            mock_run.side_effect = [get_url_result, config_result, push_result, unset_result]
+            mock_run.side_effect = [get_url_result, push_result]
 
             result = manager.push_with_authentication("/fake/repo", "main")
 
             assert result['status'] == 'success'
-            # Verify credential helper was configured (not URL embedding)
-            config_call = mock_run.call_args_list[1]
-            assert 'credential.helper' in str(config_call)
-            assert 'store' in str(config_call)
-            # Verify no set-url call with embedded creds
+            # Credentials reach git only through the push's environment.
+            push_call = mock_run.call_args_list[1]
+            assert push_call.args[0] == ["git", "push", "origin", "main"]
+            assert push_call.kwargs['env']['REPOSWARM_GIT_PASSWORD'] == 'test-pass'
+            assert 'test-pass' not in str(push_call.args)
+            # No git config writes, global or local, and no set-url with embedded creds
+            assert not any('config' in call.args[0] for call in mock_run.call_args_list)
             assert not any(
                 'set-url' in str(call) and '@' in str(call)
                 for call in mock_run.call_args_list
