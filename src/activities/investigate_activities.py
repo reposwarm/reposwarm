@@ -564,6 +564,14 @@ def _is_inside(root: str, path: str) -> bool:
     return os.path.commonpath([root_real, path_real]) == root_real
 
 
+def _is_non_retryable_analysis_error(error: Exception) -> bool:
+    try:
+        from investigator.core.claude_analyzer import NonRetryableAnalysisError
+    except ImportError:
+        return False
+    return isinstance(error, NonRetryableAnalysisError)
+
+
 def _non_retryable(message: str):
     """An activity error Temporal must not retry: the input will not change on retry."""
     from temporalio.exceptions import ApplicationError
@@ -1233,8 +1241,8 @@ async def analyze_with_claude_context(input_params: AnalyzeWithClaudeInput) -> A
         
     except Exception as e:
         activity.logger.error(f"Claude analysis failed: {str(e)}")
-        if type(e).__name__ == "TruncatedResponseError":
-            # Same input and max_tokens would stop again: fail the step, do not retry.
+        if _is_non_retryable_analysis_error(e):
+            # The same request would fail the same way: fail the step, do not retry.
             raise _non_retryable(f"Failed to analyze with Claude: {str(e)}") from e
         raise Exception(f"Failed to analyze with Claude: {str(e)}") from e
 

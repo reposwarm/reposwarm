@@ -28,7 +28,7 @@ def validate_environment():
         from model_ids import resolve_model_id
         claude_model = Config.CLAUDE_MODEL  # ANTHROPIC_MODEL, then CLAUDE_MODEL, then the default
         use_bedrock_model = os.getenv('CLAUDE_PROVIDER') == 'bedrock' or os.getenv('CLAUDE_CODE_USE_BEDROCK') == '1'
-        model_id = resolve_model_id(claude_model, use_bedrock_model)
+        model_id = resolve_model_id(claude_model, use_bedrock_model, via_proxy=bool(os.getenv('ANTHROPIC_BASE_URL')))
         logger.info(f"  ✓ Claude model: {claude_model}" + (f" ({model_id})" if model_id != claude_model else ""))
     except ValueError as e:
         errors.append(f"Invalid Claude model: {e}")

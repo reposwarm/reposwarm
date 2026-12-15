@@ -16,8 +16,10 @@ Sources (read 2026-12-15):
   (Sonnet 4.5, Opus 4.5 and Opus 4.1 are LEGACY there).
 """
 
+import logging
 import re
-from typing import Optional
+
+_log = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 
@@ -73,20 +75,37 @@ RETIRED_MODELS = frozenset({
     "claude-3-haiku-20240307",
 })
 
-# us.anthropic.claude-sonnet-5-5, global.anthropic.claude-sonnet-4-6,
-# anthropic.claude-haiku-4-5-20251001-v1:0, ...
-_BEDROCK_ID = re.compile(r"^(?:[a-z]{2,6}(?:-[a-z]+)?\.)?anthropic\.(claude-[a-z0-9.-]+?)(?:-v\d+(?::\d+)?)?$")
+# Old IDs that are not real Claude API IDs but worked through the old Bedrock
+# map (claude-sonnet-4-6-20260120 was the default before CORE-3). They keep
+# working and log a warning.
+DEPRECATED_ALIASES = {
+    "claude-sonnet-4-6-20260120": "claude-sonnet-4-6",
+    "claude-opus-4-6-20260120": "claude-opus-4-6",
+}
+
+# The model part of every Bedrock ID we map, e.g. "anthropic.claude-opus-4-6-v1".
+# These are exactly the 16 Anthropic models in `aws bedrock list-foundation-models`.
+BEDROCK_MODELS = frozenset(bedrock_id.split(".", 1)[1] for bedrock_id in BEDROCK_MODEL_IDS.values())
+
+# Cross-region inference profile prefixes, seen in list-inference-profiles
+# across regions (us, eu, jp, au, ca, in, global) plus apac and us-gov from
+# the Bedrock docs.
+BEDROCK_PREFIXES = frozenset({"us", "us-gov", "eu", "apac", "jp", "au", "ca", "in", "global"})
+
+# [prefix.]anthropic.<model>: us.anthropic.claude-sonnet-5-5, anthropic.claude-haiku-4-5-20251001-v1:0
+_BEDROCK_ID = re.compile(r"^(?:([a-z]+(?:-[a-z]+)?)\.)?(anthropic\.claude-[a-z0-9.:-]+)$")
+_VERSION_SUFFIX = re.compile(r"-v\d+(?::\d+)?$")
 # arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-5-5
 # arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123
 # arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-5-5
 _BEDROCK_ARN = re.compile(
     r"^arn:aws[a-z-]*:bedrock:[a-z0-9-]+:\d{0,12}:"
-    r"(?:inference-profile|application-inference-profile|foundation-model)/[A-Za-z0-9.:_-]+$"
+    r"(inference-profile|application-inference-profile|foundation-model)/([A-Za-z0-9.:_-]+)$"
 )
 
 
 def is_bedrock_model_id(model_name: str) -> bool:
-    """True for a Bedrock model ID, inference profile ID or Bedrock ARN."""
+    """True for a Bedrock model ID, inference profile ID or Bedrock ARN (shape only)."""
     return bool(_BEDROCK_ID.match(model_name) or _BEDROCK_ARN.match(model_name))
 
 
@@ -94,12 +113,35 @@ def _known_models() -> str:
     return ", ".join(BEDROCK_MODEL_IDS)
 
 
+def _retired(base: str) -> bool:
+    return base in RETIRED_MODELS or base.startswith(("claude-3-", "claude-2", "claude-instant"))
+
+
+def _check_bedrock_id(model_name: str, bedrock_id: str, prefix_allowed: bool) -> None:
+    """Raise unless bedrock_id is [prefix.]anthropic.<a model we map>."""
+    match = _BEDROCK_ID.match(bedrock_id)
+    if not match:
+        raise ValueError(f"Unknown Claude model {model_name!r}: not an Anthropic Bedrock model ID")
+    prefix, model = match.groups()
+    if _retired(_VERSION_SUFFIX.sub("", model.split(".", 1)[1])):
+        raise ValueError(f"Claude model {model_name!r} is retired. Use {DEFAULT_MODEL} "
+                         f"or another current model: {_known_models()}")
+    if prefix is not None and (not prefix_allowed or prefix not in BEDROCK_PREFIXES):
+        raise ValueError(f"Unknown Claude model {model_name!r}: unknown Bedrock region prefix "
+                         f"{prefix!r} (known: {', '.join(sorted(BEDROCK_PREFIXES))})")
+    if model not in BEDROCK_MODELS:
+        raise ValueError(f"Unknown Claude model {model_name!r}: {model!r} is not a known Bedrock "
+                         f"model. Known: {', '.join(sorted(BEDROCK_MODELS))}")
+
+
 def validate_model_id(model_name) -> str:
     """Check that a model ID is one we know, in Claude API or Bedrock form.
 
-    Accepts a plain ID from BEDROCK_MODEL_IDS, a Bedrock model or inference
-    profile ID (us./eu./apac./global./... prefix or none), or a Bedrock ARN.
-    The provider is not checked here; resolve_model_id() does that.
+    Accepts a plain ID from BEDROCK_MODEL_IDS or DEPRECATED_ALIASES; a Bedrock
+    model or inference profile ID whose model part is one we map, with a known
+    region prefix or none; an inference-profile or foundation-model ARN with
+    the same check; or an application-inference-profile ARN (opaque, passed
+    through). The provider is not checked here; resolve_model_id() does that.
 
     Returns:
         The model ID, unchanged.
@@ -117,34 +159,52 @@ def validate_model_id(model_name) -> str:
                          f"(did you mean {model_name.lower()!r}?)")
 
     if model_name.startswith("arn:"):
-        if _BEDROCK_ARN.match(model_name):
-            return model_name
-        raise ValueError(f"Invalid Claude model {model_name!r}: not a Bedrock inference profile "
-                         f"or foundation model ARN")
+        arn = _BEDROCK_ARN.match(model_name)
+        if not arn:
+            raise ValueError(f"Invalid Claude model {model_name!r}: not a Bedrock inference profile "
+                             f"or foundation model ARN")
+        kind, resource = arn.groups()
+        if kind != "application-inference-profile":
+            _check_bedrock_id(model_name, resource, prefix_allowed=(kind == "inference-profile"))
+        return model_name
 
-    bedrock = _BEDROCK_ID.match(model_name)
-    base = bedrock.group(1) if bedrock else model_name
-    if base in RETIRED_MODELS or base.startswith(("claude-3-", "claude-2", "claude-instant")):
+    if "anthropic." in model_name:
+        _check_bedrock_id(model_name, model_name, prefix_allowed=True)
+        return model_name
+    if _retired(model_name):
         raise ValueError(f"Claude model {model_name!r} is retired. Use {DEFAULT_MODEL} "
                          f"or another current model: {_known_models()}")
-    if bedrock:
-        return model_name
-    if model_name in BEDROCK_MODEL_IDS:
+    if model_name in BEDROCK_MODEL_IDS or model_name in DEPRECATED_ALIASES:
         return model_name
     raise ValueError(f"Unknown Claude model {model_name!r}. Known models: {_known_models()} "
                      f"(or a Bedrock ID such as {BEDROCK_MODEL_IDS[DEFAULT_MODEL]})")
 
 
-def resolve_model_id(model_name: str, use_bedrock: bool) -> str:
+def resolve_model_id(model_name: str, use_bedrock: bool, via_proxy: bool = False) -> str:
     """Return the model ID to send to the provider in use.
 
     On Bedrock, a plain ID becomes its Bedrock ID and a Bedrock ID is kept.
     On the Claude API, the plain ID is kept and a Bedrock ID is an error.
+    A deprecated alias resolves to its model, with a warning.
+
+    via_proxy: the Claude API client goes to ANTHROPIC_BASE_URL (for example
+    a LiteLLM proxy). The proxy defines its own model names, so any non-empty
+    name without spaces is sent as given, as before CORE-3.
 
     Raises:
         ValueError: when the model is invalid or does not fit the provider.
     """
+    if via_proxy and not use_bedrock:
+        if not isinstance(model_name, str) or not model_name or model_name != model_name.strip():
+            raise ValueError(f"Invalid Claude model {model_name!r}: it must be a non-empty string "
+                             f"without spaces around it")
+        return model_name
     validate_model_id(model_name)
+    if model_name in DEPRECATED_ALIASES:
+        target = DEPRECATED_ALIASES[model_name]
+        _log.warning(f"Claude model {model_name!r} is deprecated and not a real model ID; "
+                     f"using {target!r}. Set ANTHROPIC_MODEL to {target!r} or {DEFAULT_MODEL!r}.")
+        model_name = target
     if use_bedrock:
         if is_bedrock_model_id(model_name):
             return model_name
@@ -158,7 +218,3 @@ def resolve_model_id(model_name: str, use_bedrock: bool) -> str:
                          f"still serves it). Use {DEFAULT_MODEL}")
     return model_name
 
-
-def bedrock_model_id(model_name: str) -> Optional[str]:
-    """The Bedrock ID for a plain model ID, or None if there is none."""
-    return BEDROCK_MODEL_IDS.get(model_name)

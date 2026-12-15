@@ -28,9 +28,15 @@ if isinstance(acts.activity, MagicMock):
     acts = importlib.reload(acts)
 
 import model_ids  # noqa: E402
-from investigator.core.claude_analyzer import ClaudeAnalyzer, TruncatedResponseError  # noqa: E402
+import anthropic  # noqa: E402
+import httpx2  # noqa: E402
+from investigator.core.claude_analyzer import (  # noqa: E402
+    ClaudeAnalyzer, NonRetryableAnalysisError, TruncatedResponseError,
+)
 from investigator.core.config import Config  # noqa: E402
-from models import AnalyzeWithClaudeInput, ClaudeConfigOverrides, PromptContextDict  # noqa: E402
+from models import (  # noqa: E402
+    AnalyzeWithClaudeInput, ClaudeConfigOverrides, PromptContextDict,
+)
 from workflow_config import WorkflowConfig  # noqa: E402
 
 VALIDATORS = [model_ids.validate_model_id, Config.validate_claude_model, WorkflowConfig.validate_claude_model]
@@ -52,7 +58,25 @@ ACCEPTED = [
     "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-5-5",
     "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6",
     "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-5-5",
+    # deprecated aliases (worked on Bedrock through the old map)
+    "claude-sonnet-4-6-20260120",
+    "claude-opus-4-6-20260120",
 ]
+
+# Every Anthropic ID in `aws bedrock list-inference-profiles` (us-east-1, eu-west-1,
+# ap-northeast-1, ap-southeast-2, ca-central-1, ap-south-1, ap-southeast-1) and
+# `list-foundation-models --by-provider anthropic` (us-east-1, eu-west-1), 2026-12-15.
+LIVE_BEDROCK_MODELS = [
+    "claude-fable-5", "claude-fable-5-1", "claude-fable-5-2", "claude-haiku-4-5-20251001-v1:0",
+    "claude-haiku-5-5", "claude-opus-4-1-20250805-v1:0", "claude-opus-4-5-20251101-v1:0",
+    "claude-opus-4-6-v1", "claude-opus-4-7", "claude-opus-4-8", "claude-opus-5", "claude-opus-5-5",
+    "claude-sonnet-4-5-20250929-v1:0", "claude-sonnet-4-6", "claude-sonnet-5", "claude-sonnet-5-5",
+]
+LIVE_BEDROCK_PREFIXES = ["us", "eu", "jp", "au", "ca", "in", "global"]
+LIVE_BEDROCK_IDS = (
+    [f"anthropic.{m}" for m in LIVE_BEDROCK_MODELS]
+    + [f"{p}.anthropic.{m}" for p in LIVE_BEDROCK_PREFIXES for m in LIVE_BEDROCK_MODELS]
+)
 
 REJECTED = [
     ("", "non-empty"),
@@ -67,10 +91,21 @@ REJECTED = [
     ("claude-opus-4-20250514", "retired"),
     ("us.anthropic.claude-3-5-sonnet-20241022-v2:0", "retired"),
     ("us.anthropic.claude-sonnet-4-20250514-v1:0", "retired"),
-    ("claude-sonnet-4-6-20260120", "Unknown"),  # the old, invalid default
     ("claude-sonnet", "Unknown"),
     ("gpt-4o", "Unknown"),
     ("arn:aws:iam::123456789012:role/x", "ARN"),
+    # too-loose Bedrock forms found by the independent test (M3)
+    ("us.anthropic.claude-garbage", "not a known Bedrock model"),
+    ("us.anthropic.claude-x", "not a known Bedrock model"),
+    ("zzzzzz.anthropic.claude-sonnet-5-5", "region prefix"),
+    ("anthropic.claude-sonnet-5-5..", "not a known Bedrock model"),
+    ("us.anthropic.claude-sonnet-5-5-v99:99", "not a known Bedrock model"),
+    ("us.anthropic.claude-haiku-3-5-20241022-v1:0", "not a known Bedrock model"),
+    ("arn:aws:bedrock:us-east-1::foundation-model/meta.llama3-70b-instruct-v1:0", "not an Anthropic"),
+    ("arn:aws:bedrock:us-east-1::foundation-model/us.anthropic.claude-sonnet-5-5", "region prefix"),
+    ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-garbage",
+     "not a known Bedrock model"),
+    ("us.anthropic.claude-opus-4-6", "not a known Bedrock model"),  # needs -v1
 ]
 
 
@@ -85,6 +120,16 @@ class TestValidator:
     def test_rejects_with_reason(self, validate, model, reason):
         with pytest.raises(ValueError, match=reason):
             validate(model)
+
+    @pytest.mark.parametrize("bedrock_id", LIVE_BEDROCK_IDS)
+    def test_every_live_bedrock_id_passes(self, bedrock_id):
+        assert model_ids.validate_model_id(bedrock_id) == bedrock_id
+        arn_kind = "foundation-model" if bedrock_id.startswith("anthropic.") else "inference-profile"
+        arn = f"arn:aws:bedrock:us-east-1:123456789012:{arn_kind}/{bedrock_id}"
+        assert model_ids.validate_model_id(arn) == arn
+
+    def test_map_covers_exactly_the_live_models(self):
+        assert model_ids.BEDROCK_MODELS == {f"anthropic.{m}" for m in LIVE_BEDROCK_MODELS}
 
     def test_unknown_model_error_lists_known_ids(self):
         with pytest.raises(ValueError) as err:
@@ -149,6 +194,30 @@ class TestResolve:
         with pytest.raises(ValueError, match="CLAUDE_PROVIDER=bedrock"):
             model_ids.resolve_model_id("us.anthropic.claude-sonnet-5-5", False)
 
+    @pytest.mark.parametrize("alias,bedrock_id,api_id", [
+        ("claude-sonnet-4-6-20260120", "us.anthropic.claude-sonnet-4-6", "claude-sonnet-4-6"),
+        ("claude-opus-4-6-20260120", "us.anthropic.claude-opus-4-6-v1", "claude-opus-4-6"),
+    ])
+    def test_deprecated_alias_resolves_with_warning(self, alias, bedrock_id, api_id, caplog):
+        with caplog.at_level("WARNING", logger="model_ids"):
+            assert model_ids.resolve_model_id(alias, True) == bedrock_id
+        assert "deprecated" in caplog.text
+        assert model_ids.resolve_model_id(alias, False) == api_id
+
+    @pytest.mark.parametrize("name", ["claude-sonnet-4-20250514", "my-proxy-sonnet", "bedrock/claude"])
+    def test_proxy_names_pass_through(self, name):
+        # ANTHROPIC_BASE_URL (LiteLLM proxy): the proxy owns the model names.
+        assert model_ids.resolve_model_id(name, False, via_proxy=True) == name
+
+    @pytest.mark.parametrize("name", ["", None, " x"])
+    def test_proxy_still_rejects_empty_or_padded(self, name):
+        with pytest.raises(ValueError):
+            model_ids.resolve_model_id(name, False, via_proxy=True)
+
+    def test_proxy_flag_ignored_on_bedrock(self):
+        with pytest.raises(ValueError):
+            model_ids.resolve_model_id("my-proxy-sonnet", True, via_proxy=True)
+
     def test_api_rejects_bedrock_only_models(self):
         with pytest.raises(ValueError, match="only Bedrock"):
             model_ids.resolve_model_id("claude-sonnet-4-5-20250929", False)
@@ -160,6 +229,11 @@ def make_response(stop_reason, *blocks):
     response.stop_reason = stop_reason
     response.content = list(blocks)
     return response
+
+
+def api_error(error_class, status):
+    request = httpx2.Request("POST", "https://api.example/v1/messages")
+    return error_class("boom", response=httpx2.Response(status, request=request), body=None)
 
 
 def text_block(text):
@@ -188,11 +262,35 @@ class TestAnalyzerStopReason:
         with pytest.raises(TruncatedResponseError, match="max_tokens"):
             analyzer.analyze_with_context("p {repo_structure}", "s")
 
-    def test_refusal_raises(self, analyzer):
-        analyzer.client.messages.create.return_value = make_response("refusal")
+    @pytest.mark.parametrize("stop_reason", ["refusal", "model_context_window_exceeded", "pause_turn", "tool_use"])
+    def test_other_stop_reasons_are_non_retryable(self, analyzer, stop_reason):
+        analyzer.client.messages.create.return_value = make_response(stop_reason, text_block("x"))
 
-        with pytest.raises(Exception, match="refusal"):
+        with pytest.raises(NonRetryableAnalysisError, match=stop_reason):
             analyzer.analyze_with_context("p {repo_structure}", "s")
+
+    @pytest.mark.parametrize("status,error_class", [
+        (400, anthropic.BadRequestError), (404, anthropic.NotFoundError),
+        (401, anthropic.AuthenticationError), (403, anthropic.PermissionDeniedError),
+    ])
+    def test_request_errors_are_non_retryable(self, analyzer, status, error_class):
+        analyzer.client.messages.create.side_effect = api_error(error_class, status)
+
+        with pytest.raises(NonRetryableAnalysisError):
+            analyzer.analyze_with_context("p {repo_structure}", "s")
+
+    @pytest.mark.parametrize("error", [
+        lambda: api_error(anthropic.RateLimitError, 429),
+        lambda: api_error(anthropic.InternalServerError, 500),
+        lambda: anthropic.APIConnectionError(request=httpx2.Request("POST", "https://x")),
+        lambda: RuntimeError("socket closed"),
+    ])
+    def test_transient_errors_stay_retryable(self, analyzer, error):
+        analyzer.client.messages.create.side_effect = error()
+
+        with pytest.raises(Exception) as err:
+            analyzer.analyze_with_context("p {repo_structure}", "s")
+        assert not isinstance(err.value, NonRetryableAnalysisError)
 
     def test_thinking_block_first_is_skipped(self, analyzer):
         analyzer.client.messages.create.return_value = make_response(
@@ -201,7 +299,7 @@ class TestAnalyzerStopReason:
         assert analyzer.analyze_with_context("p {repo_structure}", "s") == "part 1 part 2"
 
     def test_unknown_model_fails_before_any_call(self, analyzer):
-        with pytest.raises(ValueError, match="Unknown"):
+        with pytest.raises(NonRetryableAnalysisError, match="Unknown"):
             analyzer.analyze_with_context("p {repo_structure}", "s",
                                           config_overrides={"claude_model": "claude-nope"})
         analyzer.client.messages.create.assert_not_called()
@@ -210,8 +308,8 @@ class TestAnalyzerStopReason:
 class TestActivityDoesNotSaveTruncated:
     """A max_tokens stop fails the step as non-retryable and nothing is cached."""
 
-    @pytest.fixture
-    def cache(self, monkeypatch):
+    @pytest.fixture(params=["max_tokens", "refusal"])
+    def cache(self, request, monkeypatch):
         monkeypatch.setenv("PROMPT_CONTEXT_STORAGE", "file")
         monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
         monkeypatch.delenv("CLAUDE_PROVIDER", raising=False)
@@ -224,7 +322,7 @@ class TestActivityDoesNotSaveTruncated:
             "prompt_content": "p {repo_structure}", "repo_structure": "s", "context": "",
         }
         client = Mock()
-        client.messages.create.return_value = make_response("max_tokens", text_block("cut off"))
+        client.messages.create.return_value = make_response(request.param, text_block("cut off"))
 
         with patch("activities.investigation_cache.InvestigationCache", return_value=cache), \
              patch("utils.prompt_context.create_prompt_context_manager"), \
@@ -243,5 +341,6 @@ class TestActivityDoesNotSaveTruncated:
             await ActivityEnvironment().run(acts.analyze_with_claude_context, request)
 
         assert err.value.non_retryable
-        assert "max_tokens" in str(err.value)
+        assert "stop" in str(err.value)
         cache.save_prompt_result.assert_not_called()
+

@@ -19,12 +19,26 @@ CONTEXT_PLACEHOLDER = "{previous_context}"
 REPO_STRUCTURE_SECTION = "\n---\n\n## Repository Structure and Files"
 
 
-class TruncatedResponseError(Exception):
+class NonRetryableAnalysisError(Exception):
+    """An analysis error that the same request cannot fix on a retry.
+
+    The activity reports these to Temporal as non-retryable.
+    """
+
+
+class TruncatedResponseError(NonRetryableAnalysisError):
     """Claude stopped at max_tokens, so the analysis is incomplete.
 
     Retrying with the same max_tokens is likely to stop again, so the
     activity reports this as non-retryable instead of saving the text.
     """
+
+
+# API errors that a retry of the same request cannot fix (bad request, unknown
+# model, bad credentials, no access). Rate limits, 5xx and timeouts stay
+# retryable.
+_NON_RETRYABLE_API_ERRORS = ("BadRequestError", "NotFoundError", "AuthenticationError",
+                             "PermissionDeniedError", "UnprocessableEntityError")
 
 
 def ensure_context_placeholder(prompt_template: str, previous_context: Optional[str],
@@ -95,7 +109,8 @@ class ClaudeAnalyzer:
             ValueError: If the model is unknown, retired, or does not fit the
                 provider (no silent fallback to the name as given)
         """
-        model_id = resolve_model_id(model_name, self.use_bedrock)
+        model_id = resolve_model_id(model_name, self.use_bedrock,
+                                    via_proxy=bool(os.getenv('ANTHROPIC_BASE_URL')))
         if model_id != model_name:
             self.logger.debug(f"Mapped {model_name} to Bedrock model {model_id}")
         return model_id
@@ -177,8 +192,11 @@ class ClaudeAnalyzer:
         claude_model = config_overrides.get("claude_model") or Config.CLAUDE_MODEL
         max_tokens = config_overrides.get("max_tokens") or Config.MAX_TOKENS
 
-        # Get the appropriate model ID for the current provider (raises on a bad ID)
-        model_id = self._get_model_id(claude_model)
+        # Get the appropriate model ID for the current provider
+        try:
+            model_id = self._get_model_id(claude_model)
+        except ValueError as e:
+            raise NonRetryableAnalysisError(str(e)) from e
 
         try:
             self.logger.info("Sending analysis request to Claude API")
@@ -191,9 +209,12 @@ class ClaudeAnalyzer:
             )
         except Exception as e:
             self.logger.error(f"Claude API request failed: {str(e)}")
+            import anthropic
+            if isinstance(e, tuple(getattr(anthropic, name) for name in _NON_RETRYABLE_API_ERRORS)):
+                raise NonRetryableAnalysisError(f"Failed to get analysis from Claude: {str(e)}") from e
             raise Exception(f"Failed to get analysis from Claude: {str(e)}") from e
 
-        # Current models think by default; the answer is in the text blocks.
+        # Read only the text blocks: a response can also hold thinking blocks.
         analysis_text = "".join(
             block.text for block in response.content if getattr(block, "type", None) == "text"
         )
@@ -205,15 +226,19 @@ class ClaudeAnalyzer:
                 f"Raise MAX_TOKENS (or the max_tokens override) and run the step again."
             )
             self.logger.error(message)
+            self.logger.debug(f"Truncated text (first 1000 chars): {analysis_text[:1000]}")
             raise TruncatedResponseError(message)
 
         if response.stop_reason not in ("end_turn", "stop_sequence"):
+            # refusal, model_context_window_exceeded, pause_turn, tool_use: the
+            # same request would stop the same way.
             message = f"Claude stopped with stop_reason={response.stop_reason!r} (model {model_id}); no analysis saved."
             self.logger.error(message)
-            raise Exception(message)
+            raise NonRetryableAnalysisError(message)
 
         if not analysis_text:
-            raise Exception(f"Claude returned no text (model {model_id}, stop_reason {response.stop_reason!r})")
+            raise NonRetryableAnalysisError(
+                f"Claude returned no text (model {model_id}, stop_reason {response.stop_reason!r})")
 
         self.logger.info(f"Received analysis from Claude ({len(analysis_text)} characters)")
         self.logger.debug(f"Analysis preview (first 1000 chars): {analysis_text[:1000]}...")
