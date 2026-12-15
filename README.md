@@ -211,6 +211,19 @@ Or edit `prompts/repos.json` directly:
 }
 ```
 
+### What the Model Reads (file contents)
+
+Each analysis section sends the model the repository's file tree **and the text of selected files**, chosen for that section. Before this, the model saw only the tree and the documents said so.
+
+- **Which files:** manifests and the root README first (`package.json`, `pyproject.toml`, `go.mod`, `Dockerfile`, ...), then files whose path matches the section (routes and controllers for APIs, models and migrations for DBs, CI workflows and Terraform for deployment, ...), then entry points (`main.*`, `index.*`, `app.*`), then the rest. Code comes before config, tests and docs. The order is fixed, so the same commit gives the same prompt.
+- **How much:** up to `PROMPT_FILES_MAX_CHARS` characters of file text per section (default `24000`, about 10k tokens), at most 6000 characters from one file. Cut files and files left out are marked in the prompt.
+- **Never sent:** `.env*` files, keys and certificates (`*.pem`, `*.key`, `id_rsa`, ...), credentials files, `*.tfvars` / `*.tfstate`, any file holding a private key, lock files, binaries, minified and generated files, `node_modules`, `vendor`, build output, files over 1 MB, symlinks, and anything that resolves outside the clone.
+- **Safety:** file text is fenced and labelled as untrusted data; nothing in it is run.
+
+**Cost.** A run has 17 sections (more for typed repos). A tiny repo (5 KB) adds about 2.7k input tokens per section, about 45k per run. A larger repo fills the budget: about 10k tokens per section, about 170k per run. At list prices that is roughly $0.34 per large-repo run on Sonnet 5.5 ($2 per million input tokens) or under $0.02 on Haiku 5.5; Bedrock prices can differ.
+
+**Tune it** on the worker: `PROMPT_FILES_MAX_CHARS=12000` halves the cost; `PROMPT_FILES_MAX_CHARS=0` turns file contents off (tree only, the old behavior). The setting is not part of the cache key: after you change it, run `reposwarm investigate <repo> --force` to redo cached sections.
+
 ### Analysis Prompt Types
 
 | Type | Focus | Prompts |

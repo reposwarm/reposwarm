@@ -1,4 +1,4 @@
-version=2
+version=3
 You are a library implementation expert. Analyze the internal architecture and implementation details of this library.
 
 **Special Instruction**: Only document internal architecture components that are ACTUALLY implemented in the codebase. Do NOT list design patterns, frameworks, or tools that are not present.

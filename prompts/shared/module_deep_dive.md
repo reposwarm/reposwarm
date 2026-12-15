@@ -1,4 +1,4 @@
-version=1
+version=2
 Based on the previous response, focus specifically on the Detailed Component Breakdown. For each of the components - Analyze its contents and provide details on:
 1.  **Core Responsibility:** What is the primary purpose of this module within the application?
 2.  **Key Components:** What are the main sub-directories, files, classes, or functions within this module? Briefly describe their roles.

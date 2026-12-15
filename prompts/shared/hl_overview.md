@@ -1,4 +1,4 @@
-version=2
+version=3
 ## Repository Structure and Files
 
 {repo_structure}

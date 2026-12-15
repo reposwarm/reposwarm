@@ -1,4 +1,4 @@
-version=1
+version=2
 Act as an infrastructure environment specialist. Analyze how this infrastructure-as-code project manages different environments and deployment strategies.
 
 **Special Instruction**: Only document environment management strategies that are ACTUALLY implemented in the codebase. Do NOT list environment management tools, deployment strategies, or configurations that are not present.

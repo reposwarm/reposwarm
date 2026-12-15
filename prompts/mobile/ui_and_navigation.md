@@ -1,4 +1,4 @@
-version=1
+version=2
 Act as a mobile UI/UX architect. Analyze the user interface structure, navigation patterns, and screen organization in this mobile application.
 
 **Special Instruction**: Only document UI components and navigation patterns that are ACTUALLY implemented in the codebase. Do NOT list UI frameworks, navigation libraries, or design systems that are not present.

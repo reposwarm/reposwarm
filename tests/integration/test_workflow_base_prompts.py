@@ -91,7 +91,7 @@ async def read_prompt(prompts_dir: str, file_name: str) -> dict:
 
 
 @activity.defn(name="save_prompt_context_activity")
-async def save_ctx(context: dict, prompt: str, structure: str, deps: str = None) -> dict:
+async def save_ctx(context: dict, prompt: str, structure: str, deps: str = None, repo_path: str = None) -> dict:
     return {"status": "success", "context": {**context, "data_reference_key": f"data_{context['step_name']}"}}
 
 
