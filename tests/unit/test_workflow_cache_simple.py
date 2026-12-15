@@ -8,6 +8,7 @@ import sys
 import os
 from pathlib import Path
 import pytest
+from typing import Optional
 from unittest.mock import Mock, patch, MagicMock
 
 # Add src to path
@@ -116,7 +117,8 @@ def test_workflow_run_method_uses_pydantic_models():
     
     request_param = params[0]
     assert request_param.name == 'request', "Parameter should be named 'request'"
-    assert request_param.annotation == InvestigateSingleRepoRequest, "Parameter should be InvestigateSingleRepoRequest"
+    # Optional, so a null or missing request reaches run and fails once (CORE-3b)
+    assert request_param.annotation == Optional[InvestigateSingleRepoRequest], "Parameter should be Optional[InvestigateSingleRepoRequest]"
     
     # Check return type annotation
     assert sig.return_annotation == InvestigateSingleRepoResult, "Return type should be InvestigateSingleRepoResult"

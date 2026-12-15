@@ -33,6 +33,9 @@ def _invalid_request(field: str, error: ValueError) -> ApplicationError:
 # Bad input fails the workflow once. Without this, the pydantic
 # ValidationError raised while decoding the input (or building a model in
 # run) fails only the workflow task, which Temporal retries without end.
+# Any ValidationError raised in workflow code (also activity or child result
+# decode) now fails the workflow, so models built from other data must catch
+# it. failure_exception_types is marked experimental in temporalio 1.17.
 @workflow.defn(failure_exception_types=[ValidationError])
 class InvestigateReposWorkflow:
     """Workflow that investigates multiple repositories from repos.json."""
@@ -276,14 +279,32 @@ class InvestigateReposWorkflow:
                 
                 logger.info(f"Starting investigation for repository: {repo_name} (type: {repo_type})")
                 
-                # Create Pydantic request model
-                request = InvestigateSingleRepoRequest(
-                    repo_name=repo_name,
-                    repo_url=repo_url,
-                    repo_type=repo_type,
-                    force=force,
-                    config_overrides=config_overrides
-                )
+                # Create Pydantic request model. A bad repos.json entry (an ssh
+                # URL, a non-string url or type) costs only that repo: the
+                # workflow lists ValidationError as a failure type, so letting
+                # it escape would end the whole long-running workflow.
+                try:
+                    request = InvestigateSingleRepoRequest(
+                        repo_name=repo_name,
+                        repo_url=repo_url,
+                        repo_type=repo_type,
+                        force=force,
+                        config_overrides=config_overrides
+                    )
+                except ValidationError as e:
+                    logger.error(f"Chunk {chunk_num}: ✗ Invalid repos.json entry for {repo_name}: {e}")
+                    all_results.append(InvestigateSingleRepoResult(
+                        status="failed",
+                        repo_name=repo_name,
+                        repo_url=str(repo_url),
+                        repo_type="generic",
+                        latest_commit="unknown",
+                        branch_name="unknown",
+                        reason=f"Invalid repos.json entry: {e}",
+                        message=f"Skipped {repo_name}: invalid repos.json entry: {e}"
+                    ))
+                    failed_count += 1
+                    continue
                 
                 # Start the child workflow (non-blocking)
                 handle = await workflow.start_child_workflow(

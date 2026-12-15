@@ -47,6 +47,8 @@ BAD_INPUTS = [
     (InvestigateReposWorkflow, ("not-a-request", 0)),
     (InvestigateReposWorkflow, ({}, "not-an-int")),
     (InvestigateSingleRepoWorkflow, {}),
+    (InvestigateSingleRepoWorkflow, None),
+    (InvestigateSingleRepoWorkflow, ()),  # no argument
     (InvestigateSingleRepoWorkflow, {"repo_name": "", "repo_url": "https://github.com/example/demo"}),
     (InvestigateSingleRepoWorkflow, {**GOOD_REPO, "repo_url": ""}),
     (InvestigateSingleRepoWorkflow, {**GOOD_REPO, "config_overrides": {"max_tokens": 0}}),
@@ -92,8 +94,8 @@ async def test_bad_input_fails_the_workflow_once(workflow_cls, arg):
             await asyncio.wait_for(handle.result(), timeout=15)
         assert await _task_failures(handle) == []
 
-    cause = err.value.cause
-    assert "validation error" in str(cause).lower()
+    cause = str(err.value.cause).lower()
+    assert "validation error" in cause or "missing request" in cause
 
 
 @pytest.mark.parametrize("workflow_cls,arg", GOOD_INPUTS, ids=_ids(GOOD_INPUTS))
