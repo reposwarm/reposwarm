@@ -1,6 +1,6 @@
 # Worker Docker image — python:3.12-slim + uv for deps
 # No mise, no extra runtimes — just Python and the worker code
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 # Build arguments
 ARG BUILD_ENV=development
