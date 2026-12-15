@@ -6,6 +6,7 @@ a real activity context, as they would on the worker.
 
 import importlib
 import os
+import subprocess
 import sys
 from unittest.mock import MagicMock, patch
 
@@ -367,3 +368,228 @@ class TestForceSection:
 
         assert out.cached is True
         analyzer.analyze_with_context.assert_not_called()
+
+
+# --- CORE-2b hardening -----------------------------------------------------
+
+def swap_after_realpath(monkeypatch, watched, swap):
+    """Run swap() right after os.path.realpath(watched) returns: the check-then-open gap."""
+    real_realpath = os.path.realpath
+    state = {"done": False}
+
+    def hooked(path, *args, **kwargs):
+        result = real_realpath(path, *args, **kwargs)
+        if not state["done"] and os.fspath(path) == str(watched):
+            state["done"] = True
+            swap()
+        return result
+
+    monkeypatch.setattr(os.path, "realpath", hooked)
+    return state
+
+
+class TestDependencyReadRace:
+    """N1: the file is opened first and the open descriptor is checked."""
+
+    async def test_file_swapped_for_outside_link_after_check_is_not_read(self, layout, monkeypatch):
+        clone, _, secret = layout
+        req = clone / "requirements.txt"
+        req.write_text("requests==2.0\n")
+
+        def swap():
+            req.unlink()
+            req.symlink_to(secret)
+
+        state = swap_after_realpath(monkeypatch, req, swap)
+        result = await run(acts.read_dependencies_activity, str(clone))
+
+        assert state["done"]
+        assert CANARY not in result["formatted_content"]
+
+    async def test_file_swap_is_caught_by_o_nofollow_without_proc(self, layout, monkeypatch):
+        """Where /proc/self/fd is missing (non-Linux), O_NOFOLLOW alone refuses the swapped link."""
+        clone, _, secret = layout
+        req = clone / "requirements.txt"
+        req.write_text("requests==2.0\n")
+        real_islink = os.path.islink
+        monkeypatch.setattr(os.path, "islink",
+                            lambda p: False if str(p).startswith("/proc/self/fd/") else real_islink(p))
+
+        def swap():
+            req.unlink()
+            req.symlink_to(secret)
+
+        state = swap_after_realpath(monkeypatch, req, swap)
+        result = await run(acts.read_dependencies_activity, str(clone))
+
+        assert state["done"]
+        assert CANARY not in result["formatted_content"]
+
+    async def test_parent_dir_swapped_for_outside_link_after_check_is_not_read(self, layout, monkeypatch):
+        """O_NOFOLLOW guards only the last component; the fd check covers the parents."""
+        clone, outside, _ = layout
+        (outside / "requirements.txt").write_text(CANARY)
+        sub = clone / "sub"
+        sub.mkdir()
+        (sub / "requirements.txt").write_text("requests==2.0\n")
+
+        def swap():
+            sub.rename(clone / "sub-old")
+            sub.symlink_to(outside, target_is_directory=True)
+
+        state = swap_after_realpath(monkeypatch, sub / "requirements.txt", swap)
+        result = await run(acts.read_dependencies_activity, str(clone))
+
+        assert state["done"]
+        assert CANARY not in result["formatted_content"]
+
+    async def test_fifo_or_dir_named_like_a_dependency_file_is_skipped_without_hanging(self, layout):
+        clone, _, _ = layout
+        os.mkfifo(clone / "requirements.txt")
+        (clone / "requirements-dev.txt").mkdir()  # a directory with a dependency-file name
+        (clone / "go.mod").write_text("module m\n")
+
+        result = await run(acts.read_dependencies_activity, str(clone))
+
+        assert dep_contents(result) == [("/go.mod", "module m\n")]
+
+
+def assert_non_retryable(exc_info, text):
+    from temporalio.exceptions import ApplicationError
+
+    assert isinstance(exc_info.value, ApplicationError)
+    assert exc_info.value.non_retryable is True
+    assert text in str(exc_info.value)
+
+
+class TestHubFilesDir:
+    """N2: ARCH_HUB_FILES_DIR may not lead outside the hub root."""
+
+    @pytest.fixture
+    def dirs(self, tmp_path):
+        hub = tmp_path / "hub"
+        hub.mkdir()
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        return hub, elsewhere
+
+    async def save_local(self, hub, files_dir):
+        with patch(f"{CONFIG}.ARCH_HUB_MODE", "local"), \
+             patch(f"{CONFIG}.ARCH_HUB_LOCAL_PATH", str(hub)), \
+             patch(f"{CONFIG}.ARCH_HUB_FILES_DIR", files_dir):
+            return await run(acts.save_to_arch_hub, [{"repo_name": "demo", "arch_file_content": "x"}])
+
+    async def test_local_files_dir_symlink_outside_hub_is_refused(self, dirs):
+        hub, elsewhere = dirs
+        (hub / "arch").symlink_to(elsewhere, target_is_directory=True)
+
+        with pytest.raises(Exception) as exc_info:
+            await self.save_local(hub, "arch")
+
+        assert_non_retryable(exc_info, "resolves outside")
+        assert list(elsewhere.iterdir()) == []
+
+    async def test_local_relative_files_dir_outside_hub_is_refused(self, dirs):
+        hub, elsewhere = dirs
+
+        with pytest.raises(Exception) as exc_info:
+            await self.save_local(hub, "../elsewhere")
+
+        assert_non_retryable(exc_info, "resolves outside")
+        assert list(elsewhere.iterdir()) == []
+
+    async def test_local_nested_files_dir_under_outside_link_creates_nothing(self, dirs):
+        hub, elsewhere = dirs
+        (hub / "arch").symlink_to(elsewhere, target_is_directory=True)
+
+        with pytest.raises(Exception) as exc_info:
+            await self.save_local(hub, "arch/sub")
+
+        assert_non_retryable(exc_info, "resolves outside")
+        assert list(elsewhere.iterdir()) == []
+
+    async def test_local_files_dir_symlink_inside_hub_is_allowed(self, dirs):
+        hub, _ = dirs
+        (hub / "real").mkdir()
+        (hub / "arch").symlink_to("real", target_is_directory=True)
+
+        result = await self.save_local(hub, "arch")
+
+        assert result["status"] == "success"
+        assert (hub / "real" / "demo.arch.md").read_text() == "x"
+
+    async def test_local_plain_files_dir_still_works(self, dirs):
+        hub, _ = dirs
+
+        result = await self.save_local(hub, "docs/arch")
+
+        assert result["status"] == "success"
+        assert (hub / "docs" / "arch" / "demo.arch.md").read_text() == "x"
+
+    @staticmethod
+    def git_hub(monkeypatch, prepare):
+        """Patch GitRepositoryManager so 'cloning' makes a local git repo and push is a no-op."""
+        for k, v in {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}.items():
+            monkeypatch.setenv(k, v)
+        pushed = {}
+
+        def clone(url, repo_dir):
+            os.makedirs(repo_dir)
+            subprocess.run(["git", "init", "-q", repo_dir], check=True)
+            prepare(repo_dir)
+            return repo_dir
+
+        def push(repo_dir, branch):
+            pushed["files"] = subprocess.run(["git", "ls-files"], cwd=repo_dir, capture_output=True,
+                                             text=True, check=True).stdout.split()
+            return {"status": "success", "message": "ok"}
+
+        gm = MagicMock()
+        gm.clone_or_update.side_effect = clone
+        gm.configure_git_user.return_value = True
+        gm.validate_github_token.return_value = {"status": "no_token", "message": "no token"}
+        gm.get_current_branch.return_value = "main"
+        gm.push_with_authentication.side_effect = push
+        return gm, pushed
+
+    async def save_git(self, gm, files_dir):
+        with patch(f"{CONFIG}.ARCH_HUB_MODE", "git"), \
+             patch(f"{CONFIG}.ARCH_HUB_BASE_URL", "https://github.com/example"), \
+             patch(f"{CONFIG}.ARCH_HUB_FILES_DIR", files_dir), \
+             patch("investigator.core.git_manager.GitRepositoryManager", return_value=gm):
+            return await run(acts.save_to_arch_hub, [{"repo_name": "demo", "arch_file_content": "x"}])
+
+    async def test_git_files_dir_symlink_outside_hub_is_refused(self, dirs, monkeypatch):
+        _, elsewhere = dirs
+        gm, _ = self.git_hub(monkeypatch, lambda repo: os.symlink(elsewhere, os.path.join(repo, "arch")))
+
+        with pytest.raises(Exception) as exc_info:
+            await self.save_git(gm, "arch")
+
+        assert_non_retryable(exc_info, "resolves outside")
+        assert list(elsewhere.iterdir()) == []
+        gm.push_with_authentication.assert_not_called()
+
+    async def test_git_plain_files_dir_still_works(self, monkeypatch):
+        gm, pushed = self.git_hub(monkeypatch, lambda repo: None)
+
+        result = await self.save_git(gm, "arch")
+
+        assert result["status"] == "success"
+        assert pushed["files"] == ["arch/demo.arch.md"]
+
+
+class TestWriteAnalysisNonRetryable:
+    """N4: a hostile arch-docs link cannot pass on retry, so it must not be retried."""
+
+    async def test_arch_docs_link_outside_is_non_retryable(self, layout):
+        clone, outside, _ = layout
+        (clone / "arch-docs").symlink_to(outside, target_is_directory=True)
+
+        with pytest.raises(Exception) as exc_info:
+            await run(acts.write_analysis_result_activity, str(clone.parent), str(clone),
+                      TestWriteAnalysisSymlinks.ANALYSIS)
+
+        assert_non_retryable(exc_info, "resolves outside the repository")
+        assert list(outside.iterdir()) == [outside / "secret.txt"]
