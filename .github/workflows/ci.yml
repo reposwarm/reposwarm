@@ -90,6 +90,27 @@ jobs:
           platforms: linux/amd64
           tags: ghcr.io/reposwarm/worker:pr-${{ github.event.pull_request.number }}
           cache-from: type=gha
+          load: true
+
+      - name: Smoke-test the image (worker imports, no dev packages)
+        env:
+          IMAGE: ghcr.io/reposwarm/worker:pr-${{ github.event.pull_request.number }}
+        run: |
+          docker run --rm "$IMAGE" python -c "import investigate_worker"
+          docker run --rm "$IMAGE" uv pip list
+          docker run --rm -i "$IMAGE" python - <<'EOF'
+          import importlib.metadata as md, sys
+          dev = ["moto", "pytest", "pytest-asyncio", "cryptography", "werkzeug"]
+          found = []
+          for name in dev:
+              try:
+                  found.append(f"{name}=={md.version(name)}")
+              except md.PackageNotFoundError:
+                  pass
+          if found:
+              sys.exit("dev packages in image: " + ", ".join(found))
+          print("no dev packages in image")
+          EOF
 
   docker:
     needs: [integration-tests, changes]
