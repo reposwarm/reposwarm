@@ -287,7 +287,7 @@ class InvestigateSingleRepoWorkflow:
             "formatted_content": deps_data["formatted_content"]
         }
 
-    async def _process_analysis_steps(self, processing_order: list, prompts_dir: str, repo_structure: Dict, config_overrides: ConfigOverrides = None, deps_formatted_content: str = None, base_prompts_config: Optional[Dict] = None) -> ProcessAnalysisResult:
+    async def _process_analysis_steps(self, processing_order: list, prompts_dir: str, repo_structure: Dict, config_overrides: ConfigOverrides = None, deps_formatted_content: str = None, base_prompts_config: Optional[Dict] = None, repo_path: Optional[str] = None) -> ProcessAnalysisResult:
         """Process each analysis step using PromptContext for cleaner abstraction."""
         if config_overrides is None:
             config_overrides = ConfigOverrides()
@@ -363,6 +363,12 @@ class InvestigateSingleRepoWorkflow:
                         else:
                             logger.warning(f"Step {step_ref} has None result key, skipping from context")
             
+            # The clone path, not file text: the activity reads the files, so
+            # their text never enters workflow history. In context_dict (not a
+            # fifth argument) so an older worker's activity still accepts it.
+            if repo_path:
+                context_dict["repo_path"] = repo_path
+
             # Save prompt data to DynamoDB using PromptContext
             logger.info(f"Saving prompt data for step: {step_name}")
             save_result = await workflow.execute_activity(
@@ -762,7 +768,7 @@ class InvestigateSingleRepoWorkflow:
         processing_order = prompts_result.processing_order
         
         # Step 5: Process each analysis step as separate activities
-        analysis_result = await self._process_analysis_steps(processing_order, prompts_dir, repo_structure, config_overrides, deps_formatted_content, prompts_result.base_prompts_config)
+        analysis_result = await self._process_analysis_steps(processing_order, prompts_dir, repo_structure, config_overrides, deps_formatted_content, prompts_result.base_prompts_config, repo_path)
         step_results = analysis_result.step_results
         all_results = analysis_result.all_results
         

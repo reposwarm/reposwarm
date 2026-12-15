@@ -1,4 +1,4 @@
-version=4
+version=5
 
 # Dependency and Architecture Analysis
 

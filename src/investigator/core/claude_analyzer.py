@@ -3,6 +3,7 @@ Claude API integration for the Claude Investigator.
 """
 
 import os
+import re
 from typing import Optional
 from .config import Config
 
@@ -177,16 +178,14 @@ class ClaudeAnalyzer:
         cleaned_template = self.clean_prompt(prompt_template)
         cleaned_template = self.ensure_context_placeholder(cleaned_template, previous_context)
         
-        # Replace placeholders in the cleaned prompt
-        prompt = cleaned_template.replace("{repo_structure}", repo_structure)
-        
-        # Add previous context if available
-        if previous_context:
-            context_section = f"\n\n## Previous Analysis Context\n\n{previous_context}\n\n"
-            prompt = prompt.replace("{previous_context}", context_section)
-        else:
-            # Remove the placeholder if no context
-            prompt = prompt.replace("{previous_context}", "")
+        # Fill both placeholders in one pass over the template: repository file
+        # text is untrusted, and a "{previous_context}" written inside a file
+        # must stay as text, not receive the context.
+        context_section = (f"\n\n## Previous Analysis Context\n\n{previous_context}\n\n"
+                           if previous_context else "")
+        values = {"{repo_structure}": repo_structure, CONTEXT_PLACEHOLDER: context_section}
+        prompt = re.sub(r"\{repo_structure\}|\{previous_context\}",
+                        lambda m: values[m.group(0)], cleaned_template)
         
         self.logger.debug(f"Prompt created ({len(prompt)} characters)")
         self.logger.debug(f"Prompt preview (first 1000 chars): {prompt[:1000]}...")

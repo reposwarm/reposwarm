@@ -1,4 +1,4 @@
-version=2
+version=3
 You are a frontend state management expert. Analyze how this application manages state and handles data flow.
 
 **Special Instruction**: If no state management is found, return "no state management pattern detected". Only document state management libraries and patterns that are ACTUALLY implemented in the codebase. Do NOT list state management tools or frameworks that are not present.

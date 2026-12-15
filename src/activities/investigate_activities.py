@@ -912,6 +912,13 @@ async def save_prompt_context_activity(context_dict: dict,
         prompt_content: The prompt template content
         repo_structure: Repository structure string
         deps_formatted_content: Optional formatted dependencies content
+
+    context_dict["repo_path"] is the clone. Selected file contents for this step
+    are read here and stored with the structure (never returned), so the text
+    stays out of workflow history. It rides in context_dict, not as a new
+    argument, so an older worker's activity (four parameters) still accepts the
+    call during a rolling deploy or rollback; it ignores the key and sends the
+    tree only. A run scheduled before CORE-10 has no key: tree only.
         
     Returns:
         Updated context dictionary with data reference key
@@ -950,8 +957,21 @@ async def save_prompt_context_activity(context_dict: dict,
                 activity.logger.info(f"Prompt expects dependencies but none were provided")
                 prompt_content = prompt_content.replace('{repo_deps}', 'No dependency files found!')
         
+        # Real file text for this step, under the PROMPT_FILES_MAX_CHARS budget
+        from investigator.core.file_contents import build_files_section
+        repo_path = context_dict.get('repo_path')
+        # A worker thread, not the event loop: reading and masking files is CPU and
+        # disk work, and other runs on this worker must not wait for it.
+        files_section = (await asyncio.to_thread(build_files_section, repo_path, context_dict.get('step_name', ''))
+                         if repo_path else "")
+        if files_section:
+            activity.logger.info(f"Adding {len(files_section)} characters of file contents for step "
+                                 f"{context_dict.get('step_name')}")
+        elif repo_path:
+            activity.logger.info("No file contents added (PROMPT_FILES_MAX_CHARS=0 or no readable files)")
+
         # Save the prompt data
-        data_key = context.save_prompt_data(prompt_content, repo_structure)
+        data_key = context.save_prompt_data(prompt_content, repo_structure + files_section)
         
         activity.logger.info(f"Successfully saved prompt data with key: {data_key}")
         

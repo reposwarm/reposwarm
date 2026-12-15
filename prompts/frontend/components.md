@@ -1,4 +1,4 @@
-version=1
+version=2
 Act as a frontend component architect. Analyze the component structure and design patterns in this frontend application.
 
 **Special Instruction**: Only document components and design patterns that are ACTUALLY implemented in the codebase. Do NOT list component libraries, frameworks, or patterns that are not present.

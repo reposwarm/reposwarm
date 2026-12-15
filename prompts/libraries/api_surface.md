@@ -1,4 +1,4 @@
-version=1
+version=2
 Act as a library API designer. Analyze the public API surface and interface design of this library.
 
 **Special Instruction**: Only document API components and design patterns that are ACTUALLY implemented in the codebase. Do NOT list API design patterns, frameworks, or tools that are not present.

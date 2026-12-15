@@ -1,4 +1,4 @@
-version=3
+version=4
 You are a DevOps architect and deployment specialist. Analyze all deployment processes, CI/CD pipelines, and infrastructure provisioning in this codebase.
 
 **Special Instruction**: If no deployment mechanisms are found, return "no deployment mechanisms detected". Only document deployment mechanisms that are ACTUALLY present in the codebase. Do NOT list deployment tools, platforms, or practices that are not implemented.
