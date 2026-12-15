@@ -51,21 +51,13 @@ class TestAzureDevOpsCredentialHelper:
             creds = manager._get_credentials_for_url(url)
             assert creds is None
 
-    def test_write_credential_store_for_azure(self):
+    def test_git_auth_env_for_azure(self):
         mock_logger = Mock()
         with patch.dict(os.environ, {'AZURE_DEVOPS_PAT': 'my-pat-token'}):
             manager = GitRepositoryManager(mock_logger)
-            url = "https://dev.azure.com/org/project/_git/repo"
-            cred_path = manager._write_credential_store(url)
-            try:
-                assert cred_path is not None
-                with open(cred_path) as f:
-                    content = f.read()
-                assert 'my-pat-token' in content
-                assert 'dev.azure.com' in content
-            finally:
-                if cred_path and os.path.exists(cred_path):
-                    os.remove(cred_path)
+            env = manager._git_auth_env("https://dev.azure.com/org/project/_git/repo")
+            assert env['REPOSWARM_GIT_PASSWORD'] == 'my-pat-token'
+            assert 'credential.https://dev.azure.com.helper' in env.values()
 
     def test_get_credentials_visualstudio_url(self):
         mock_logger = Mock()

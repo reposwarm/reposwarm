@@ -95,3 +95,19 @@ class TestWorkerIdentity:
             f"Expected 'my-custom-worker', got '{config['identity']}'. "
             "Explicit TEMPORAL_IDENTITY should take priority."
         )
+
+
+class TestWorkerSecretLogging:
+    """core-15: no part of TEMPORAL_API_KEY may reach the logs."""
+
+    def test_api_key_is_not_logged(self, caplog):
+        import logging
+        key = 'tmprl-SECRETKEY-0123456789abcdef'
+        caplog.set_level(logging.DEBUG)
+        with patch.dict(os.environ, {'TEMPORAL_API_KEY': key}):
+            config = _get_temporal_config()
+        assert config['api_key'] == key
+        logged = caplog.text
+        assert 'API Key Present: True' in logged
+        for i in range(len(key) - 3):
+            assert key[i:i + 4] not in logged, f"API key fragment {key[i:i + 4]!r} was logged"

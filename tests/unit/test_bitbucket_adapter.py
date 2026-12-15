@@ -23,8 +23,10 @@ class TestBitbucketURLDetection:
 
     def test_detects_self_hosted_bitbucket(self):
         mock_logger = Mock()
-        manager = GitRepositoryManager(mock_logger)
-        assert manager._is_bitbucket_url("https://bitbucket.company.com/scm/proj/repo.git") is True
+        with patch.dict(os.environ, {}, clear=True):
+            assert GitRepositoryManager(mock_logger)._is_bitbucket_url("https://bitbucket.company.com/scm/proj/repo.git") is False
+        with patch.dict(os.environ, {'BITBUCKET_HOST': 'bitbucket.company.com'}, clear=True):
+            assert GitRepositoryManager(mock_logger)._is_bitbucket_url("https://bitbucket.company.com/scm/proj/repo.git") is True
 
     def test_rejects_github(self):
         mock_logger = Mock()
@@ -54,25 +56,17 @@ class TestBitbucketCredentialHelper:
             creds = manager._get_credentials_for_url(url)
             assert creds is None
 
-    def test_write_credential_store_for_bitbucket(self):
+    def test_git_auth_env_for_bitbucket(self):
         mock_logger = Mock()
         with patch.dict(os.environ, {
             'BITBUCKET_USERNAME': 'bb-user',
             'BITBUCKET_APP_PASSWORD': 'bb-app-pass'
         }):
             manager = GitRepositoryManager(mock_logger)
-            url = "https://bitbucket.org/user/repo"
-            cred_path = manager._write_credential_store(url)
-            try:
-                assert cred_path is not None
-                with open(cred_path) as f:
-                    content = f.read()
-                assert 'bb-user' in content
-                assert 'bb-app-pass' in content
-                assert 'bitbucket.org' in content
-            finally:
-                if cred_path and os.path.exists(cred_path):
-                    os.remove(cred_path)
+            env = manager._git_auth_env("https://bitbucket.org/user/repo")
+            assert env['REPOSWARM_GIT_USERNAME'] == 'bb-user'
+            assert env['REPOSWARM_GIT_PASSWORD'] == 'bb-app-pass'
+            assert 'credential.https://bitbucket.org.helper' in env.values()
 
     def test_get_credentials_partial_bitbucket_credentials(self):
         """Only username without app password should return None."""

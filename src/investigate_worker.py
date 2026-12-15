@@ -163,7 +163,6 @@ def get_temporal_config():
     logger.info(f"  API Key Present: {bool(config['api_key'])}")
     if config['api_key']:
         logger.info(f"  API Key Length: {len(config['api_key'])} chars")
-        logger.info(f"  API Key Preview: {config['api_key'][:10]}..." if len(config['api_key']) > 10 else "Key too short")
     logger.info("=" * 60)
     
     return config
