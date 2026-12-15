@@ -160,8 +160,6 @@ import threading
 GOOD = 'glpat-GOOD-0123456789'
 OTHER = 'glpat-OTHER-9876543210'
 
-needs_openssl = pytest.mark.skipif(shutil.which('openssl') is None, reason='openssl not installed')
-
 
 class _GitHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -234,6 +232,8 @@ def _start_server(tmp_path, name, bare, token):
 @pytest.fixture
 def https_remote(remote, monkeypatch):
     """The bare remote served over HTTPS with basic auth; GitLab token = GOOD for 127.0.0.1."""
+    if shutil.which('openssl') is None:
+        pytest.skip('openssl not installed')
     _git(remote['bare'], 'config', 'http.receivepack', 'true')
     _git(remote['bare'], 'config', 'uploadpack.allowFilter', 'true')
     srv, cert = _start_server(remote['tmp'], 'a', remote['bare'], GOOD)
@@ -250,6 +250,7 @@ def https_remote(remote, monkeypatch):
 
 
 def _tokens_seen(srv, host):
+    assert any(h == host for h, _ in srv.seen), f'server was never reached as {host}'
     return [a for h, a in srv.seen if h == host and a]
 
 
