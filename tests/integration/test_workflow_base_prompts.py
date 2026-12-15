@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'src'))
 
 from temporalio import activity  # noqa: E402
 from temporalio.api.enums.v1 import EventType  # noqa: E402
-from temporalio.client import WorkflowHistory  # noqa: E402
+from temporalio.client import WorkflowFailureError, WorkflowHistory  # noqa: E402
 from temporalio.contrib.pydantic import pydantic_data_converter  # noqa: E402
 from temporalio.testing import WorkflowEnvironment  # noqa: E402
 from temporalio.worker import Replayer, Worker  # noqa: E402
@@ -107,6 +107,13 @@ async def retrieve(manager: dict) -> dict:
     return {"status": "success", "results": {name: f"content of {name}" for name in manager["step_results"]}}
 
 
+@activity.defn(name="retrieve_all_results_activity")
+async def retrieve_without_monitoring(manager: dict) -> dict:
+    """A stored result went missing (empty answer, expired item, lost file)."""
+    return {"status": "success",
+            "results": {name: f"content of {name}" for name in manager["step_results"] if name != "monitoring"}}
+
+
 @activity.defn(name="write_analysis_result_activity")
 async def write(temp_dir: str, repo_path: str, final_analysis: str) -> dict:
     written["final_analysis"] = final_analysis
@@ -129,21 +136,24 @@ async def cleanup(repo_path: str, temp_dir: str) -> dict:
 
 
 STUBS = [health, clone, cache_check, structure, read_deps, cache_deps, read_prompt, save_ctx,
-         analyze, retrieve, write, hub, metadata, cleanup]
+         analyze, write, hub, metadata, cleanup]
 
 
-async def run_workflow(prompts_activity):
-    """Run one full investigation; return (result, history)."""
+async def run_workflow(prompts_activity, retrieve_activity=retrieve, timeout=60):
+    """Run one full investigation; return (result, history). A failed run returns its error as result."""
     written.clear()
     env = await WorkflowEnvironment.start_time_skipping(data_converter=pydantic_data_converter)
     async with env:
         async with Worker(env.client, task_queue=QUEUE, workflows=[InvestigateSingleRepoWorkflow],
-                          activities=[*STUBS, prompts_activity]):
+                          activities=[*STUBS, prompts_activity, retrieve_activity]):
             handle = await env.client.start_workflow(
                 InvestigateSingleRepoWorkflow.run,
                 {"repo_name": "demo", "repo_url": "https://github.com/example/demo", "force": True},
                 id=f"core9-{uuid.uuid4()}", task_queue=QUEUE)
-            result = await asyncio.wait_for(handle.result(), timeout=60)
+            try:
+                result = await asyncio.wait_for(handle.result(), timeout=timeout)
+            except WorkflowFailureError as e:
+                result = e
             history = await handle.fetch_history()
     return result, history
 
@@ -181,6 +191,18 @@ async def test_sections_are_the_same_as_before():
     assert with_base == without_base
 
 
+async def test_missing_monitoring_section_fails_the_run_once():
+    """The collector's monitoring tripwire ends the run FAILED; it does not retry the task forever."""
+    result, history = await run_workflow(get_prompts_config_activity, retrieve_without_monitoring, timeout=20)
+
+    assert isinstance(result, WorkflowFailureError), result
+    assert "Monitoring section missing" in str(result.cause)
+    assert _task_failures(history) == []
+    assert written == {}  # nothing written, saved to the hub or recorded as investigated
+    await Replayer(workflows=[InvestigateSingleRepoWorkflow],
+                   data_converter=pydantic_data_converter).replay_workflow(history)
+
+
 async def test_history_recorded_before_the_change_replays():
     """Runs started (or in flight) on the old worker replay on the new code."""
     history = WorkflowHistory.from_json("core9-old", OLD_HISTORY.read_text())
@@ -188,12 +210,12 @@ async def test_history_recorded_before_the_change_replays():
 
     await replayer.replay_workflow(history)
 
-    # A run cut off at any point is a prefix of this history; replay a mid-run one too.
+    # A run in flight is a prefix of this history: replay every one that ends at a workflow task.
     events = history.events
-    cut = next(i for i, e in enumerate(events)
-               if e.event_type == EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED) + 3
-    partial = WorkflowHistory(history.workflow_id, events[:cut])
-    await replayer.replay_workflow(partial)
+    cuts = [i + 1 for i, e in enumerate(events) if e.event_type == EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED]
+    assert len(cuts) > 50
+    for cut in cuts:
+        await replayer.replay_workflow(WorkflowHistory(history.workflow_id, events[:cut]))
 
 
 async def test_new_history_replays():

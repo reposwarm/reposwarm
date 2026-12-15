@@ -469,8 +469,14 @@ class InvestigateSingleRepoWorkflow:
             # Log but don't fail - some repos might not have all sections
         
         # Use the collector to combine results in the correct order
-        all_results = results_collector.combine_results(results_map, processing_order)
-        
+        # combine_results raises ValueError when the monitoring section is
+        # missing. A plain exception here would retry the workflow task
+        # forever; end the run FAILED once instead.
+        try:
+            all_results = results_collector.combine_results(results_map, processing_order)
+        except ValueError as e:
+            raise ApplicationError(str(e), type="MissingSection", non_retryable=True) from e
+
         # Get statistics for logging
         stats = results_collector.get_statistics()
         logger.info(f"Results collection statistics: {stats}")

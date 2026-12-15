@@ -743,7 +743,7 @@ class InvestigationCache:
             saved_item = self.storage_client.save_analysis_result(
                 reference_key=reference_key,
                 result_content=json.dumps(dependencies_data),
-                step_name="dependencies",
+                step_name="dependencies_cache",  # not a report section name
                 ttl_minutes=ttl_minutes
             )
             if saved_item.get("status") != "success":

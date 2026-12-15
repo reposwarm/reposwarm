@@ -97,6 +97,9 @@ def test_save_then_get_dependencies_round_trips_on_dynamodb(dynamodb):
     assert saved["status"] == "success", saved
     assert saved["reference_key"] == "deps_demo-repo_1_abcd1234"
     assert cache.get_dependencies("deps_demo-repo_1_abcd1234") == DEPS
+    # Not the name of the real "dependencies" report section.
+    items = dynamodb.table.scan()["Items"]
+    assert [i.get("step_name") for i in items] == ["dependencies_cache"]
 
 
 def test_save_then_get_dependencies_round_trips_on_file_storage(file_storage):
