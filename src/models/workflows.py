@@ -73,6 +73,7 @@ class PromptsConfigResult(BaseModel):
     processing_order: List[Dict[str, Any]] = Field(..., description="Order of prompt processing")
     prompt_versions: Dict[str, str] = Field(default_factory=dict, description="Mapping of prompt names to versions")
     status: str = Field(default="success", description="Status of the operation")
+    base_prompts_config: Optional[Dict[str, Any]] = Field(default=None, description="Contents of prompts/base_prompts.json, None if unavailable")
 
 
 class AnalysisStepResult(BaseModel):

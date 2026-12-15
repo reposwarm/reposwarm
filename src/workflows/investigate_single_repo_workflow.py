@@ -224,7 +224,9 @@ class InvestigateSingleRepoWorkflow:
             prompts_dir=prompts_result["prompts_dir"],
             processing_order=prompts_result["processing_order"],
             prompt_versions=prompts_result.get("prompt_versions", {}),
-            status=prompts_result.get("status", "success")
+            status=prompts_result.get("status", "success"),
+            # Absent in results recorded before CORE-9; None keeps their replay.
+            base_prompts_config=prompts_result.get("base_prompts_config")
         )
 
     async def _read_and_cache_dependencies(self, repo_path: str) -> dict:
@@ -285,7 +287,7 @@ class InvestigateSingleRepoWorkflow:
             "formatted_content": deps_data["formatted_content"]
         }
 
-    async def _process_analysis_steps(self, processing_order: list, prompts_dir: str, repo_structure: Dict, config_overrides: ConfigOverrides = None, deps_formatted_content: str = None) -> ProcessAnalysisResult:
+    async def _process_analysis_steps(self, processing_order: list, prompts_dir: str, repo_structure: Dict, config_overrides: ConfigOverrides = None, deps_formatted_content: str = None, base_prompts_config: Optional[Dict] = None) -> ProcessAnalysisResult:
         """Process each analysis step using PromptContext for cleaner abstraction."""
         if config_overrides is None:
             config_overrides = ConfigOverrides()
@@ -295,18 +297,8 @@ class InvestigateSingleRepoWorkflow:
         self._status = "analyzing"
         self._last_heartbeat = workflow.now()
         
-        # Initialize the results collector with base prompts config
-        # Load base prompts config for validation
-        import json
-        from pathlib import Path
-        try:
-            base_prompts_path = Path(__file__).parent.parent / "prompts" / "base_prompts.json"
-            with open(base_prompts_path, 'r') as f:
-                base_prompts_config = json.load(f)
-        except Exception as e:
-            logger.warning(f"Could not load base prompts config: {e}")
-            base_prompts_config = None
-        
+        # Base prompts config comes from get_prompts_config_activity: workflow
+        # code may not read files.
         results_collector = AnalysisResultsCollector(self._repo_name, base_prompts_config)
         
         # Track step results for building context
@@ -477,8 +469,14 @@ class InvestigateSingleRepoWorkflow:
             # Log but don't fail - some repos might not have all sections
         
         # Use the collector to combine results in the correct order
-        all_results = results_collector.combine_results(results_map, processing_order)
-        
+        # combine_results raises ValueError when the monitoring section is
+        # missing. A plain exception here would retry the workflow task
+        # forever; end the run FAILED once instead.
+        try:
+            all_results = results_collector.combine_results(results_map, processing_order)
+        except ValueError as e:
+            raise ApplicationError(str(e), type="MissingSection", non_retryable=True) from e
+
         # Get statistics for logging
         stats = results_collector.get_statistics()
         logger.info(f"Results collection statistics: {stats}")
@@ -764,23 +762,13 @@ class InvestigateSingleRepoWorkflow:
         processing_order = prompts_result.processing_order
         
         # Step 5: Process each analysis step as separate activities
-        analysis_result = await self._process_analysis_steps(processing_order, prompts_dir, repo_structure, config_overrides, deps_formatted_content)
+        analysis_result = await self._process_analysis_steps(processing_order, prompts_dir, repo_structure, config_overrides, deps_formatted_content, prompts_result.base_prompts_config)
         step_results = analysis_result.step_results
         all_results = analysis_result.all_results
         
         # Step 6: Combine all results into final analysis using the collector
         # The collector already validated and formatted the results
-        # Load base prompts config again for the final collector
-        import json
-        from pathlib import Path
-        try:
-            base_prompts_path = Path(__file__).parent.parent / "prompts" / "base_prompts.json"
-            with open(base_prompts_path, 'r') as f:
-                base_prompts_config = json.load(f)
-        except Exception as e:
-            base_prompts_config = None
-        
-        results_collector_final = AnalysisResultsCollector(self._repo_name, base_prompts_config)
+        results_collector_final = AnalysisResultsCollector(self._repo_name, prompts_result.base_prompts_config)
         final_analysis = results_collector_final.generate_final_analysis(all_results)
         
         # Step 7: Write final analysis to file
