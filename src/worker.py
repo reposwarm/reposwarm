@@ -84,11 +84,22 @@ def validate_environment():
     else:
         logger.info("  ✓ AWS credentials shared with Bedrock")
 
+    # Bedrock reads AWS_REGION, then AWS_DEFAULT_REGION (model_ids.bedrock_region);
+    # DynamoDB and the other AWS clients read AWS_DEFAULT_REGION only.
+    if use_bedrock:
+        from model_ids import bedrock_region
+        region = bedrock_region()
+        if not region:
+            warnings.append("AWS_REGION is set but empty: the Bedrock client has no region")
+        elif os.getenv('AWS_REGION') is None and os.getenv('AWS_DEFAULT_REGION') is None:
+            warnings.append("AWS_REGION and AWS_DEFAULT_REGION not set: Bedrock uses 'us-east-1'")
+        else:
+            logger.info(f"  ✓ Bedrock region: {region}")
     if not os.getenv('AWS_DEFAULT_REGION'):
-        warnings.append("AWS_DEFAULT_REGION not set, using default 'us-east-1'")
-        logger.info("  ⚠ AWS region not set, will use 'us-east-1'")
+        warnings.append("AWS_DEFAULT_REGION not set: DynamoDB uses 'us-east-1'")
+        logger.info("  ⚠ AWS_DEFAULT_REGION not set, DynamoDB will use 'us-east-1'")
     else:
-        logger.info(f"  ✓ AWS region: {os.getenv('AWS_DEFAULT_REGION')}")
+        logger.info(f"  ✓ AWS region (DynamoDB): {os.getenv('AWS_DEFAULT_REGION')}")
 
     # Temporal configuration
     temporal_url = os.getenv('TEMPORAL_SERVER_URL', 'localhost:7233')

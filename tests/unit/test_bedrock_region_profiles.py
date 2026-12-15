@@ -75,10 +75,61 @@ def test_resolves_to_a_profile_that_exists_in_the_region(region, plain, given):
     prefix, _, part = resolved.partition(".")
     assert part == model, "same model, never a different one"
     assert prefix in have[model], f"{resolved} does not exist in {region}"
-    if region in US_REGIONS:
-        assert resolved == f"us.{model}"
+    if region in US_REGIONS or "us" in have[model]:
+        assert resolved == f"us.{model}", "us. exists here: same as main"
     else:
         assert prefix == (geo if geo in have[model] else "global")
+
+
+@pytest.mark.parametrize("region", sorted(OBSERVED))
+@pytest.mark.parametrize("plain", sorted(BEDROCK_MODEL_IDS))
+def test_global_is_never_chosen_while_a_narrower_profile_is_recorded(region, plain):
+    model = BEDROCK_MODEL_IDS[plain].split(".", 1)[1]
+    recorded = {p for p, models in model_ids.BEDROCK_REGION_PROFILES.get(region, {}).items() if model in models}
+    for given in (plain, BEDROCK_MODEL_IDS[plain]):
+        try:
+            resolved = resolve_model_id(given, use_bedrock=True, region=region)
+        except ValueError:
+            assert not recorded and model not in model_ids.BEDROCK_GLOBAL_MODELS
+            continue
+        if recorded or region in US_REGIONS:
+            assert not resolved.startswith("global."), f"{given} widened to global. in {region}"
+
+
+@pytest.mark.parametrize("plain", sorted(BEDROCK_MODEL_IDS))
+def test_ca_central_1_equals_main_for_every_mapped_model(plain):
+    for given in (plain, BEDROCK_MODEL_IDS[plain]):
+        if plain == "claude-opus-4-1-20250805":
+            continue  # main sends us. Opus 4.1, which ca-central-1 does not list; it fails either way
+        assert resolve_model_id(given, True, region="ca-central-1") == BEDROCK_MODEL_IDS[plain]
+
+
+@pytest.fixture
+def fresh_log():
+    model_ids._logged_rewrites.clear()
+    yield
+    model_ids._logged_rewrites.clear()
+
+
+@pytest.mark.parametrize("given,region,expect_log", [
+    ("us.anthropic.claude-sonnet-5-5", "eu-west-1", True),    # explicit us. rewritten
+    ("claude-fable-5-2", "eu-west-1", True),                  # global. chosen
+    ("claude-sonnet-5-5", "me-central-1", True),              # global. chosen (unlisted region)
+    ("claude-sonnet-5-5", "eu-west-1", False),                # plain -> eu.: no widening
+    ("us.anthropic.claude-opus-5-5", "ca-central-1", False),  # unchanged
+    ("claude-sonnet-5-5", "us-east-1", False),
+    ("eu.anthropic.claude-sonnet-5-5", "eu-west-1", False),
+])
+def test_rewrite_or_global_logs_one_line(fresh_log, caplog, given, region, expect_log):
+    with caplog.at_level("WARNING", logger="model_ids"):
+        for _ in range(3):
+            used = resolve_model_id(given, True, region=region)
+    lines = [r.getMessage() for r in caplog.records if r.name == "model_ids"]
+    if expect_log:
+        assert len(lines) == 1, lines
+        assert given in lines[0] and used in lines[0] and region in lines[0]
+    else:
+        assert lines == []
 
 
 @pytest.mark.parametrize("region", US_REGIONS + ["", None, "us-gov-west-1", "us-gov-east-1", "cn-north-1",
@@ -109,6 +160,12 @@ def test_explicit_prefix_or_arn_is_passed_through(given):
 
 def test_upper_case_and_padded_region_are_read_as_lower_case():
     assert resolve_model_id("claude-sonnet-5-5", True, region=" EU-WEST-1 ") == "eu.anthropic.claude-sonnet-5-5"
+
+
+def test_ca_central_1_keeps_us_for_plain_and_us_ids():
+    assert resolve_model_id("us.anthropic.claude-opus-5-5", True, region="ca-central-1") == "us.anthropic.claude-opus-5-5"
+    assert resolve_model_id("claude-sonnet-4-6", True, region="ca-central-1") == "us.anthropic.claude-sonnet-4-6"
+    assert resolve_model_id("claude-sonnet-5-5", True, region="ca-central-1") == "us.anthropic.claude-sonnet-5-5"
 
 
 def test_unknown_commercial_region_gets_global():
@@ -154,3 +211,20 @@ def test_analyzer_fails_once_when_no_profile_exists():
                     analyzer.analyze_with_context("p {repo_structure}", "s",
                                                   config_overrides={"claude_model": "claude-opus-4-1-20250805"})
                 client.messages.create.assert_not_called()
+
+
+def _validate(env):
+    import worker
+    with patch.dict(os.environ, {"CLAUDE_CODE_USE_BEDROCK": "1", "ANTHROPIC_MODEL": "claude-sonnet-5-5", **env},
+                    clear=True):
+        with patch("boto3.client"):
+            _errors, warnings = worker.validate_environment()
+    return [w for w in warnings if "region" in w.lower() or "REGION" in w]
+
+
+def test_worker_region_message_names_what_bedrock_really_uses():
+    assert _validate({"AWS_REGION": "eu-west-1", "AWS_DEFAULT_REGION": "eu-west-1"}) == []
+    only_region = _validate({"AWS_REGION": "eu-west-1"})
+    assert only_region == ["AWS_DEFAULT_REGION not set: DynamoDB uses 'us-east-1'"]
+    assert any("Bedrock uses 'us-east-1'" in w for w in _validate({}))
+    assert any("set but empty" in w for w in _validate({"AWS_REGION": ""}))

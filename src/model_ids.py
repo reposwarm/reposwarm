@@ -111,10 +111,9 @@ _BEDROCK_ARN = re.compile(
 
 # Bedrock system-defined inference profiles per region, read with
 # `aws bedrock list-inference-profiles --type-equals SYSTEM_DEFINED --region <r>`
-# on 2026-12-15 in 17 commercial regions. Region -> (its own geo prefix, the
-# models with a profile of that prefix there). The `us.` IDs above exist only
-# in US regions (and ca-central-1), so outside the US a `us.` ID is changed to
-# the region's own prefix where that profile exists, else to `global.`.
+# on 2026-12-15 in 17 commercial regions. Region -> {prefix: the models with a
+# profile of that prefix there}, `global.` left out (see BEDROCK_GLOBAL_MODELS).
+# US regions are not listed: there the `us.` IDs above are used as before.
 # shortcut: a static list; re-read it when a model or region is added.
 _EU_MODELS = frozenset({
     "anthropic.claude-opus-5-5", "anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5",
@@ -129,37 +128,53 @@ _JP_MODELS = frozenset({
     "anthropic.claude-haiku-4-5-20251001-v1:0", "anthropic.claude-sonnet-4-5-20250929-v1:0",
 })
 _AU_MODELS = _EU_MODELS - {"anthropic.claude-opus-4-5-20251101-v1:0"}
+_OPUS_4_1 = "anthropic.claude-opus-4-1-20250805-v1:0"
 BEDROCK_REGION_PROFILES = {
-    "eu-west-1": ("eu", _EU_MODELS),
-    "eu-west-2": ("eu", _EU_MODELS),
-    "eu-west-3": ("eu", _EU_MODELS),
-    "eu-central-1": ("eu", _EU_MODELS),
-    "eu-north-1": ("eu", _EU_MODELS),
-    "ap-northeast-1": ("jp", _JP_MODELS),
-    "ap-northeast-3": ("jp", _JP_MODELS),
-    "ap-southeast-2": ("au", _AU_MODELS),
-    "ca-central-1": ("ca", frozenset({"anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5"})),
-    "ap-south-1": ("in", frozenset({"anthropic.claude-opus-5", "anthropic.claude-sonnet-5",
-                                    "anthropic.claude-haiku-4-5-20251001-v1:0"})),
-    "ap-northeast-2": (None, frozenset()),
-    "ap-southeast-1": (None, frozenset()),
-    "sa-east-1": (None, frozenset()),
+    "eu-west-1": {"eu": _EU_MODELS},
+    "eu-west-2": {"eu": _EU_MODELS},
+    "eu-west-3": {"eu": _EU_MODELS},
+    "eu-central-1": {"eu": _EU_MODELS},
+    "eu-north-1": {"eu": _EU_MODELS},
+    "ap-northeast-1": {"jp": _JP_MODELS},
+    "ap-northeast-3": {"jp": _JP_MODELS},
+    "ap-southeast-2": {"au": _AU_MODELS},
+    "ca-central-1": {"us": BEDROCK_MODELS - {_OPUS_4_1},
+                     "ca": frozenset({"anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5"})},
+    "ap-south-1": {"in": frozenset({"anthropic.claude-opus-5", "anthropic.claude-sonnet-5",
+                                    "anthropic.claude-haiku-4-5-20251001-v1:0"})},
+    "ap-northeast-2": {},
+    "ap-southeast-1": {},
+    "sa-east-1": {},
 }
 # `global.` profiles: the same list in all 17 regions, every model we map but Opus 4.1.
-BEDROCK_GLOBAL_MODELS = BEDROCK_MODELS - {"anthropic.claude-opus-4-1-20250805-v1:0"}
+BEDROCK_GLOBAL_MODELS = BEDROCK_MODELS - {_OPUS_4_1}
+
+# (given, used, region) already logged in this process (log once each).
+_logged_rewrites: set = set()
 
 
 def bedrock_region() -> str:
-    """The region the worker's Bedrock client uses (same lookup as ClaudeAnalyzer)."""
+    """The region the worker's Bedrock client uses (same lookup as ClaudeAnalyzer).
+
+    AWS_REGION, else AWS_DEFAULT_REGION, else us-east-1. An AWS_REGION that is
+    set but empty gives "" (no fallback), as before.
+    """
     return os.getenv('AWS_REGION', os.getenv('AWS_DEFAULT_REGION', 'us-east-1'))
 
 
 def _profile_for_region(model_name: str, bedrock_id: str, region) -> str:
-    """Return a `us.` Bedrock ID as the profile for the same model in `region`.
+    """Return a `us.` Bedrock ID as a profile for the same model that exists in `region`.
 
-    Any other ID is returned unchanged. US regions (including GovCloud), China,
-    other non-commercial partitions and an empty region keep the ID as before.
-    A commercial region not in BEDROCK_REGION_PROFILES gets `global.`.
+    Two rules:
+    1. Never change what works: the `us.` ID is kept where that `us.` profile
+       exists (US regions, ca-central-1). US regions (including GovCloud),
+       China, ISO, EUSC and an empty region keep it as before.
+    2. Never widen routing silently: `global.` is used only when no narrower
+       profile for the model exists in the region. Picking `global.`, or
+       changing a `us.` ID the caller gave, logs one line.
+
+    Any other ID is returned unchanged. A commercial region not in
+    BEDROCK_REGION_PROFILES gets `global.`.
 
     Raises:
         ValueError: when the model has no profile in the region.
@@ -171,14 +186,25 @@ def _profile_for_region(model_name: str, bedrock_id: str, region) -> str:
     if region.startswith(("us-", "cn-", "eusc-")) or "-iso" in region:
         return bedrock_id
     model = match.group(2)
-    geo, geo_models = BEDROCK_REGION_PROFILES.get(region, (None, frozenset()))
-    if model in geo_models:
-        return f"{geo}.{model}"
-    if model in BEDROCK_GLOBAL_MODELS:
-        return f"global.{model}"
-    raise ValueError(f"Claude model {model_name!r} has no Bedrock inference profile in region "
-                     f"{region!r} (no {geo + '. or ' if geo else ''}global. profile for {model!r}). "
-                     f"Use another model, such as {DEFAULT_MODEL}, or another region")
+    profiles = BEDROCK_REGION_PROFILES.get(region)
+    narrower = sorted(prefix for prefix, models in (profiles or {}).items() if model in models)
+    if "us" in narrower:
+        return bedrock_id
+    if narrower:
+        resolved, why = f"{narrower[0]}.{model}", f"{bedrock_id!r} does not exist there"
+    elif model in BEDROCK_GLOBAL_MODELS:
+        resolved = f"global.{model}"
+        why = ("no narrower profile for this model there" if profiles is not None
+               else "region not in the profile table")
+    else:
+        raise ValueError(f"Claude model {model_name!r} has no Bedrock inference profile in region "
+                         f"{region!r} (no regional or global. profile for {model!r}). "
+                         f"Use another model, such as {DEFAULT_MODEL}, or another region")
+    if (resolved.startswith("global.") or model_name == bedrock_id) \
+            and (model_name, resolved, region) not in _logged_rewrites:
+        _logged_rewrites.add((model_name, resolved, region))
+        _log.warning(f"Bedrock model {model_name!r} -> {resolved!r} in region {region!r}: {why}")
+    return resolved
 
 
 def is_bedrock_model_id(model_name: str) -> bool:

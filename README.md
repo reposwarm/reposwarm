@@ -78,18 +78,18 @@ If using Amazon Bedrock, the worker needs these env vars (set automatically by t
 - `AWS_REGION=us-east-1` (or your region)
 - `ANTHROPIC_MODEL=claude-sonnet-5-5` (the default; known IDs and the Bedrock map are in `src/model_ids.py`)
 
-On Bedrock a plain model ID, or a `us.` profile ID, becomes the same model's inference profile in the worker's region (`AWS_REGION`, else `AWS_DEFAULT_REGION`, else `us-east-1`):
+On Bedrock a plain model ID, or a `us.` profile ID, becomes the same model's inference profile in the worker's region. The region is `AWS_REGION`, else `AWS_DEFAULT_REGION`, else `us-east-1`; an `AWS_REGION` that is set but empty counts as no region. Where the `us.` profile exists it is kept, as before. `global.` is used only when no narrower profile for that model exists in the region:
 
 | region | profile used |
 |---|---|
-| US regions, GovCloud, China, no region | `us.` (unchanged) |
+| US regions, GovCloud, China, ISO, EUSC (`eusc-*`), no region | `us.` (unchanged) |
 | EU regions | `eu.` (Fable 5.2: `global.`) |
 | `ap-southeast-2` | `au.` (Fable 5.2: `global.`) |
 | `ap-northeast-1`, `ap-northeast-3` | `jp.` where it exists, else `global.` |
-| `ca-central-1` | `ca.` for Sonnet 5.5 and Haiku 5.5, else `global.` |
+| `ca-central-1` | `us.` (unchanged: those profiles exist there) |
 | other commercial regions | `global.` |
 
-An ID you give with another prefix (`eu.`, `global.`, `apac.`, ...) or an ARN is sent as given. A model with no profile in the region (for example Opus 4.1 outside the US) fails the run once with a message naming the model and region.
+Picking `global.`, or changing a `us.` ID you gave, logs one warning line naming the model given, the model used, the region and why. An ID you give with another prefix (`eu.`, `global.`, `apac.`, ...) or an ARN is sent as given. A model with no profile in the region (for example Opus 4.1 outside the US) fails the run once with a message naming the model and region.
 
 Auth options: IAM role (recommended), access keys, AWS profile, or Bedrock API keys.
 See [CLI docs](https://github.com/reposwarm/reposwarm-cli#-configure-llm-provider) for setup.
