@@ -28,8 +28,9 @@ WORKDIR /app
 # Copy application source
 COPY --chown=app:app . .
 
-# Install Python dependencies using uv
-RUN uv sync
+# Install runtime dependencies exactly as locked; dev/test packages stay out.
+# --frozen fails the build on a stale lock instead of re-resolving.
+RUN uv sync --frozen --no-dev
 
 # Activate the uv venv
 ENV VIRTUAL_ENV=/app/.venv
