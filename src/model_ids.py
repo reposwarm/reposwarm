@@ -21,6 +21,9 @@ import re
 
 _log = logging.getLogger(__name__)
 
+# Deprecated aliases already warned about in this process (warn once each).
+_warned_aliases: set = set()
+
 DEFAULT_MODEL = "claude-sonnet-5-5"
 
 # Analyses use non-streaming requests. The anthropic SDK refuses those when
@@ -202,8 +205,10 @@ def resolve_model_id(model_name: str, use_bedrock: bool, via_proxy: bool = False
     validate_model_id(model_name)
     if model_name in DEPRECATED_ALIASES:
         target = DEPRECATED_ALIASES[model_name]
-        _log.warning(f"Claude model {model_name!r} is deprecated and not a real model ID; "
-                     f"using {target!r}. Set ANTHROPIC_MODEL to {target!r} or {DEFAULT_MODEL!r}.")
+        if model_name not in _warned_aliases:
+            _warned_aliases.add(model_name)
+            _log.warning(f"Claude model {model_name!r} is deprecated and not a real model ID; "
+                         f"using {target!r}. Set ANTHROPIC_MODEL to {target!r} or {DEFAULT_MODEL!r}.")
         model_name = target
     if use_bedrock:
         if is_bedrock_model_id(model_name):

@@ -2,8 +2,10 @@ import sys
 import os
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from pydantic import ValidationError
 from temporalio import workflow
 from temporalio.common import RetryPolicy
+from temporalio.exceptions import ApplicationError
 from datetime import timedelta, datetime
 from typing import Dict, Optional
 import logging
@@ -50,7 +52,13 @@ from models import (
 logger = logging.getLogger(__name__)
 
 
-@workflow.defn
+# Bad input fails the workflow once. Without this, the pydantic
+# ValidationError raised while decoding the input (or building a model in
+# run) fails only the workflow task, which Temporal retries without end.
+# Any ValidationError raised in workflow code (also activity or child result
+# decode) now fails the workflow, so models built from other data must catch
+# it. failure_exception_types is marked experimental in temporalio 1.17.
+@workflow.defn(failure_exception_types=[ValidationError])
 class InvestigateSingleRepoWorkflow:
     """Child workflow that wraps a single-repo investigation activity."""
     
@@ -634,7 +642,7 @@ class InvestigateSingleRepoWorkflow:
             )
 
     @workflow.run
-    async def run(self, request: InvestigateSingleRepoRequest) -> InvestigateSingleRepoResult:
+    async def run(self, request: Optional[InvestigateSingleRepoRequest] = None) -> InvestigateSingleRepoResult:
         """
         Run the single repository investigation workflow.
         
@@ -644,6 +652,11 @@ class InvestigateSingleRepoWorkflow:
         Returns:
             InvestigateSingleRepoResult with investigation results
         """
+        if request is None:
+            # Started with null or no argument: fail once, do not retry the task.
+            raise ApplicationError("Missing request: InvestigateSingleRepoWorkflow needs an "
+                                   "InvestigateSingleRepoRequest", type="InvalidRequest", non_retryable=True)
+
         # Extract parameters from the request object
         repo_name = request.repo_name
         repo_url = request.repo_url

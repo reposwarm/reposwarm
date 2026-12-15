@@ -198,11 +198,23 @@ class TestResolve:
         ("claude-sonnet-4-6-20260120", "us.anthropic.claude-sonnet-4-6", "claude-sonnet-4-6"),
         ("claude-opus-4-6-20260120", "us.anthropic.claude-opus-4-6-v1", "claude-opus-4-6"),
     ])
-    def test_deprecated_alias_resolves_with_warning(self, alias, bedrock_id, api_id, caplog):
+    def test_deprecated_alias_resolves_with_warning(self, alias, bedrock_id, api_id, caplog, monkeypatch):
+        monkeypatch.setattr(model_ids, "_warned_aliases", set())
         with caplog.at_level("WARNING", logger="model_ids"):
             assert model_ids.resolve_model_id(alias, True) == bedrock_id
         assert "deprecated" in caplog.text
         assert model_ids.resolve_model_id(alias, False) == api_id
+
+    def test_deprecated_alias_warns_once_per_process(self, caplog, monkeypatch):
+        monkeypatch.setattr(model_ids, "_warned_aliases", set())
+        with caplog.at_level("WARNING", logger="model_ids"):
+            for _ in range(3):
+                model_ids.resolve_model_id("claude-sonnet-4-6-20260120", True)
+            model_ids.resolve_model_id("claude-sonnet-4-6-20260120", False)
+            model_ids.resolve_model_id("claude-opus-4-6-20260120", True)
+        warnings = [r for r in caplog.records if "deprecated" in r.getMessage()]
+        assert [r.getMessage().split("'")[1] for r in warnings] == [
+            "claude-sonnet-4-6-20260120", "claude-opus-4-6-20260120"]
 
     @pytest.mark.parametrize("name", ["claude-sonnet-4-20250514", "my-proxy-sonnet", "bedrock/claude"])
     def test_proxy_names_pass_through(self, name):
@@ -251,6 +263,9 @@ class TestAnalyzerStopReason:
     def analyzer(self, monkeypatch):
         monkeypatch.delenv("CLAUDE_PROVIDER", raising=False)
         monkeypatch.delenv("CLAUDE_CODE_USE_BEDROCK", raising=False)
+        monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+        # Config reads ANTHROPIC_MODEL at import: pin it so the host env cannot leak in.
+        monkeypatch.setattr("investigator.core.config.Config.CLAUDE_MODEL", model_ids.DEFAULT_MODEL)
         with patch("anthropic.Anthropic"):
             analyzer = ClaudeAnalyzer("test-key", Mock())
         analyzer.client = Mock()
@@ -314,6 +329,9 @@ class TestActivityDoesNotSaveTruncated:
         monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
         monkeypatch.delenv("CLAUDE_PROVIDER", raising=False)
         monkeypatch.delenv("CLAUDE_CODE_USE_BEDROCK", raising=False)
+        monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+        # Config reads ANTHROPIC_MODEL at import: pin it so the host env cannot leak in.
+        monkeypatch.setattr("investigator.core.config.Config.CLAUDE_MODEL", model_ids.DEFAULT_MODEL)
 
         cache = MagicMock()
         cache.save_prompt_result.return_value = {"status": "success", "cache_key": "k"}

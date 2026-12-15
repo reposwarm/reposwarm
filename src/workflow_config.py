@@ -31,6 +31,14 @@ class WorkflowConfig:
         The same check as Config.validate_claude_model: see
         model_ids.validate_model_id.
 
+        This check stays strict even when the worker has ANTHROPIC_BASE_URL
+        (LiteLLM proxy) set, so a proxy-only name is rejected as a per-request
+        override. Workflow code runs in the sandbox and must be deterministic:
+        it cannot read the worker's environment, and asking an activity would
+        add an event to InvestigateReposWorkflow's history (a replay change
+        for running workflows). Set a proxy-only name through ANTHROPIC_MODEL
+        on the worker instead; the worker resolves that with via_proxy.
+
         Raises:
             ValueError: If the model ID is empty, retired or unknown
         """
