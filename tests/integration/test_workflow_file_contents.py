@@ -136,11 +136,22 @@ def fixture_repo(tmp_path, monkeypatch):
     return repo
 
 
-async def _run():
+@activity.defn(name="save_prompt_context_activity")
+async def save_prompt_context_before_core10(context_dict: dict, prompt_content: str, repo_structure: str,
+                                            deps_formatted_content: str = None) -> dict:
+    """An older worker's activity: main 053084f's signature and storage calls, four parameters."""
+    from utils.prompt_context import create_prompt_context_from_dict
+    context = create_prompt_context_from_dict(context_dict)
+    prompt_content = prompt_content.replace('{repo_deps}', deps_formatted_content or 'No dependency files found!')
+    context.save_prompt_data(prompt_content, repo_structure)
+    return {"status": "success", "context": context.to_dict()}
+
+
+async def _run(activities=None):
     env = await WorkflowEnvironment.start_time_skipping(data_converter=pydantic_data_converter)
     async with env:
         async with Worker(env.client, task_queue=QUEUE, workflows=[InvestigateSingleRepoWorkflow],
-                          activities=ACTIVITIES):
+                          activities=activities or ACTIVITIES):
             handle = await env.client.start_workflow(
                 InvestigateSingleRepoWorkflow.run,
                 {"repo_name": "demo", "repo_url": "https://github.com/example/demo", "force": True},
@@ -188,3 +199,16 @@ async def test_budget_zero_sends_the_tree_only(fixture_repo, monkeypatch, caplog
     assert result.status == "success"
     assert sent_prompts and all("### File Contents" not in p and ROUTE_TEXT not in p for p in sent_prompts)
     assert any("No file contents added (PROMPT_FILES_MAX_CHARS=0" in r.getMessage() for r in caplog.records)
+
+
+async def test_new_workflow_runs_on_an_older_workers_activity(fixture_repo):
+    """Rolling deploy or rollback: new workflow code, old 4-parameter save activity. No TypeError."""
+    old = [a for a in ACTIVITIES if a is not save_prompt_context_activity] + [save_prompt_context_before_core10]
+
+    result, history = await _run(old)
+
+    assert result.status == "success"
+    assert len(sent_prompts) == 17
+    assert all("### File Contents" not in p for p in sent_prompts)  # the old activity sends the tree only
+    await Replayer(workflows=[InvestigateSingleRepoWorkflow],
+                   data_converter=pydantic_data_converter).replay_workflow(history)

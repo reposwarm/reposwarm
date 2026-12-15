@@ -215,12 +215,17 @@ Or edit `prompts/repos.json` directly:
 
 Each analysis section sends the model the repository's file tree **and the text of selected files**, chosen for that section. Before this, the model saw only the tree and the documents said so.
 
-- **Which files:** manifests and the root README first (`package.json`, `pyproject.toml`, `go.mod`, `Dockerfile`, ...), then files whose path matches the section (routes and controllers for APIs, models and migrations for DBs, CI workflows and Terraform for deployment, ...), then entry points (`main.*`, `index.*`, `app.*`), then the rest. Code comes before config, tests and docs. The order is fixed, so the same commit gives the same prompt.
-- **How much:** up to `PROMPT_FILES_MAX_CHARS` characters of file text per section (default `24000`, about 10k tokens), at most 6000 characters from one file. Cut files and files left out are marked in the prompt.
-- **Never sent:** `.env*` files, keys and certificates (`*.pem`, `*.key`, `id_rsa`, ...), credentials files, `*.tfvars` / `*.tfstate`, any file holding a private key, lock files, binaries, minified and generated files, `node_modules`, `vendor`, build output, files over 1 MB, symlinks, and anything that resolves outside the clone.
-- **Safety:** file text is fenced and labelled as untrusted data; nothing in it is run.
+- **Which files:** root manifests and the root README first (`package.json`, `pyproject.toml`, `go.mod`, `Dockerfile`, ...; together at most a third of the budget), then files whose path matches the section (routes and controllers for APIs, models and migrations for DBs, CI workflows and Terraform for deployment, ...), then entry points (`main.*`, `index.*`, `app.*`) and nested manifests, then the rest. Code comes before config, tests and docs. The order is fixed, so the same commit gives the same prompt.
+- **How much:** the whole "File Contents" block of a section, headers and fences included, is at most `PROMPT_FILES_MAX_CHARS` characters (default `24000`, about 10k tokens); at most 6000 characters from one file. Cut files and files left out are marked in the prompt.
+- **Never sent:**
+  - credentials: `.env*`; anything under `.aws/`, `.kube/`, `.docker/`, `.ssh/`, `.gnupg/`, `.azure/`, `.gcloud/`; names holding `.tfstate` or `.tfvars`; `kubeconfig*`; data files (`.json`, `.yaml`, `.csv`, `.txt`, `.ini`, no extension, ...) whose name holds `secret`, `credential`, `accesskey` or `access_key` (so `credentials.csv`, `accessKeys.csv`, `application_default_credentials.json`, `secrets.yaml`); `*.secret`, `*.secrets`; `.s3cfg`, `.boto`, `.npmrc`, `.pypirc`, `.netrc`, `.pgpass`, `.git-credentials`, `.htpasswd`, `.vault-token`, `.terraformrc`; `service-account*.json`; keys and certificates (`*.pem`, `*.key`, `*.p12`, `*.crt`, `id_rsa*`, ...); any file holding a private-key header
+  - lock files, binaries, files that are mostly non-printable, empty files, minified and generated files (`*.min.js`, `*.gen.*`, `@generated` / `DO NOT EDIT`), `node_modules`, `vendor`, build output, files over 1 MB
+  - names with control characters, symlinks, hard links, and anything that resolves outside the clone
+- **Masked:** strings shaped like AWS key IDs and secret keys, and GitHub, GitLab, Slack, Stripe, Anthropic, OpenAI, Google and npm tokens, are replaced with `[MASKED]`.
+- **Text:** UTF-8; a file that is not valid UTF-8 is read as Latin-1.
+- **Safety:** file text is fenced and labelled as untrusted data; nothing in it is run. Control characters in names are shown as `?` in the tree.
 
-**Cost.** A run has 17 sections (more for typed repos). A tiny repo (5 KB) adds about 2.7k input tokens per section, about 45k per run. A larger repo fills the budget: about 10k tokens per section, about 170k per run. At list prices that is roughly $0.34 per large-repo run on Sonnet 5.5 ($2 per million input tokens) or under $0.02 on Haiku 5.5; Bedrock prices can differ.
+**Cost.** A run has 17 sections (more for typed repos). Measured extra input tokens per run: a tiny library about 33k; a larger repo that fills the budget about 125k-150k (at most about 9.3k per section). At list prices that is about $0.30 per large-repo run on Sonnet 5.5 ($2 per million input tokens) or about $0.015 on Haiku 5.5; Bedrock prices can differ.
 
 **Tune it** on the worker: `PROMPT_FILES_MAX_CHARS=12000` halves the cost; `PROMPT_FILES_MAX_CHARS=0` turns file contents off (tree only, the old behavior). The setting is not part of the cache key: after you change it, run `reposwarm investigate <repo> --force` to redo cached sections.
 

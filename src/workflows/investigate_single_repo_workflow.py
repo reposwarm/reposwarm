@@ -363,13 +363,17 @@ class InvestigateSingleRepoWorkflow:
                         else:
                             logger.warning(f"Step {step_ref} has None result key, skipping from context")
             
+            # The clone path, not file text: the activity reads the files, so
+            # their text never enters workflow history. In context_dict (not a
+            # fifth argument) so an older worker's activity still accepts it.
+            if repo_path:
+                context_dict["repo_path"] = repo_path
+
             # Save prompt data to DynamoDB using PromptContext
             logger.info(f"Saving prompt data for step: {step_name}")
             save_result = await workflow.execute_activity(
                 save_prompt_context_activity,
-                # repo_path, not file text: the activity reads the files, so
-                # their text never enters workflow history.
-                args=[context_dict, prompt_content, repo_structure, deps_formatted_content, repo_path],
+                args=[context_dict, prompt_content, repo_structure, deps_formatted_content],
                 start_to_close_timeout=timedelta(minutes=2),
                 retry_policy=RetryPolicy(
                     maximum_attempts=2,

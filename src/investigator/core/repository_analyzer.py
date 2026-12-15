@@ -4,6 +4,7 @@ Repository structure analysis for the Claude Investigator.
 
 import os
 from .config import Config
+from .file_contents import safe_name
 
 
 class RepositoryAnalyzer:
@@ -78,7 +79,7 @@ class RepositoryAnalyzer:
             # Add directory (except for root)
             if level > 0:
                 dir_name = os.path.basename(root)
-                structure.append(f"{indent}{Config.DIR_ICON} {dir_name}/")
+                structure.append(f"{indent}{Config.DIR_ICON} {safe_name(dir_name)}/")
                 stats['dirs'] += 1
             
             # If we're at max depth, don't descend further
@@ -86,7 +87,7 @@ class RepositoryAnalyzer:
                 # Show [NESTED] marker for directories we won't explore
                 if dirs:
                     for dir_name in sorted(dirs):
-                        structure.append(f"{indent}  {Config.DIR_ICON} {dir_name}/ [NESTED]")
+                        structure.append(f"{indent}  {Config.DIR_ICON} {safe_name(dir_name)}/ [NESTED]")
                         stats['nested'] += 1
                 dirs[:] = []  # Stop os.walk from descending
                 
@@ -98,7 +99,7 @@ class RepositoryAnalyzer:
                 # Add files (only if within depth limit)
                 file_indent = '  ' * (level + 1) if level > 0 else '  '
                 for file in sorted(files):
-                    structure.append(f"{file_indent}{Config.FILE_ICON} {file}")
+                    structure.append(f"{file_indent}{Config.FILE_ICON} {safe_name(file)}")
                     stats['files'] += 1
         
         self.logger.debug(
