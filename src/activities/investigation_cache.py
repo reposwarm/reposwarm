@@ -6,6 +6,7 @@ investigations, determining when a repository needs re-investigation and
 managing the storage of investigation metadata.
 """
 
+import json
 import logging
 from typing import Dict, Optional, Any
 from datetime import datetime, timezone
@@ -737,12 +738,16 @@ class InvestigationCache:
             self.logger.debug(f"   Reference key: {reference_key}")
             self.logger.debug(f"   TTL: {ttl_days} days ({ttl_minutes} minutes)")
             
-            # Save using the storage client's abstracted method
-            saved_item = self.storage_client.save_temporary_analysis_data(
+            # Both storage backends (DynamoDBClient, file-based manager) store
+            # a string under a reference key; the dict is stored as JSON.
+            saved_item = self.storage_client.save_analysis_result(
                 reference_key=reference_key,
-                data_content=dependencies_data,
+                result_content=json.dumps(dependencies_data),
+                step_name="dependencies",
                 ttl_minutes=ttl_minutes
             )
+            if saved_item.get("status") != "success":
+                raise RuntimeError(saved_item.get("message", "storage did not save the dependencies"))
             
             self.logger.info(f"✅ DEPENDENCIES CACHED: Successfully cached dependencies for {repo_name}")
             
@@ -771,7 +776,8 @@ class InvestigationCache:
         """
         try:
             self.logger.info(f"🔍 DEPENDENCIES: Retrieving dependencies with key: {reference_key}")
-            data = self.storage_client.get_temporary_analysis_data(reference_key)
+            stored = self.storage_client.get_analysis_result(reference_key)
+            data = json.loads(stored) if stored else None
             
             if data:
                 self.logger.info(f"✅ DEPENDENCIES FOUND: Successfully retrieved dependencies")

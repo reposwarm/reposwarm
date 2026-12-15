@@ -1601,11 +1601,23 @@ async def get_prompts_config_activity(repo_path: str, repo_type: str, repo_url: 
         
         activity.logger.info(f"Found {len(processing_order)} analysis steps with {len(prompt_versions)} prompt versions")
         
+        # The workflow validates sections against base_prompts.json. It is
+        # read here because workflow code may not open files (Temporal sandbox).
+        base_prompts_config = None
+        base_prompts_path = os.path.join(os.path.dirname(prompts_dir), "base_prompts.json")
+        try:
+            import json
+            with open(base_prompts_path, 'r', encoding='utf-8') as f:
+                base_prompts_config = json.load(f)
+        except (OSError, ValueError) as e:
+            activity.logger.warning(f"Could not load base prompts config from {base_prompts_path}: {e}")
+        
         return {
             "status": "success",
             "prompts_dir": prompts_dir,
             "processing_order": processing_order,
-            "prompt_versions": prompt_versions
+            "prompt_versions": prompt_versions,
+            "base_prompts_config": base_prompts_config
         }
         
     except Exception as e:
