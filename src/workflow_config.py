@@ -4,6 +4,8 @@ This module contains only pure Python code with no external dependencies
 to avoid Temporal workflow sandbox restrictions.
 """
 
+from model_ids import DEFAULT_MODEL, MAX_NONSTREAMING_TOKENS, validate_model_id
+
 
 class WorkflowConfig:
     """Configuration constants for workflows - no external dependencies.
@@ -14,21 +16,9 @@ class WorkflowConfig:
     """
     
     # Claude API settings (not actually used - see note above)
-    CLAUDE_MODEL = "claude-opus-4-5-20251101"
-    MAX_TOKENS = 6000
-    
-    # Valid Claude model names for validation (4.x models only)
-    # See: https://platform.claude.com/docs/en/about-claude/models/overview
-    VALID_CLAUDE_MODELS = [
-        # Claude 4.5 (current)
-        "claude-sonnet-4-5-20250929",
-        "claude-haiku-4-5-20251001",
-        "claude-opus-4-5-20251101",  # current default
-        "claude-opus-4-1-20250805",
-        # Claude 4.0 (legacy)
-        "claude-sonnet-4-20250514",
-        "claude-opus-4-20250514",
-    ]
+    CLAUDE_MODEL = DEFAULT_MODEL
+    MAX_TOKENS = 16000
+    MAX_TOKENS_LIMIT = MAX_NONSTREAMING_TOKENS
     
     # Workflow configuration
     WORKFLOW_CHUNK_SIZE = 8  # Number of sub-workflows to run in parallel 
@@ -36,37 +26,15 @@ class WorkflowConfig:
     
     @staticmethod
     def validate_claude_model(model_name: str) -> str:
-        """Validate and return claude model name.
-        
-        Args:
-            model_name: The model name to validate
-            
-        Returns:
-            The validated model name
-            
+        """Validate a Claude model ID (Claude API or Bedrock form).
+
+        The same check as Config.validate_claude_model: see
+        model_ids.validate_model_id.
+
         Raises:
-            ValueError: If model name is not in valid list
+            ValueError: If the model ID is empty, retired or unknown
         """
-        if not isinstance(model_name, str):
-            raise ValueError(f"Invalid claude_model '{model_name}'. Must be a string")
-        
-        # Accept Bedrock-style model IDs (us.anthropic.*, anthropic.*, or IDs with :version suffix)
-        if model_name.startswith(("us.anthropic.", "anthropic.")) or ":0" in model_name:
-            return model_name
-        
-        # Accept models with region prefix stripped
-        stripped = model_name
-        for prefix in ("us.", "eu.", "ap."):
-            stripped = stripped.removeprefix(prefix)
-        stripped = stripped.removesuffix("-v1:0").removesuffix(":0")
-        
-        if stripped in WorkflowConfig.VALID_CLAUDE_MODELS:
-            return model_name
-        
-        if model_name not in WorkflowConfig.VALID_CLAUDE_MODELS:
-            valid_models_str = ", ".join(WorkflowConfig.VALID_CLAUDE_MODELS)
-            raise ValueError(f"Invalid claude_model '{model_name}'. Must be one of: {valid_models_str} (or Bedrock model ID like us.anthropic.claude-*)")
-        return model_name
+        return validate_model_id(model_name)
     
     @staticmethod
     def validate_max_tokens(tokens: int) -> int:
@@ -79,10 +47,10 @@ class WorkflowConfig:
             The validated max tokens value
             
         Raises:
-            ValueError: If tokens is not in valid range (100-8000)
+            ValueError: If tokens is not in valid range (100-MAX_TOKENS_LIMIT)
         """
-        if not isinstance(tokens, int) or tokens < 100 or tokens > 8000:
-            raise ValueError(f"Invalid max_tokens '{tokens}'. Must be integer between 100 and 8000")
+        if not isinstance(tokens, int) or tokens < 100 or tokens > WorkflowConfig.MAX_TOKENS_LIMIT:
+            raise ValueError(f"Invalid max_tokens '{tokens}'. Must be integer between 100 and {WorkflowConfig.MAX_TOKENS_LIMIT}")
         return tokens
     
     @staticmethod

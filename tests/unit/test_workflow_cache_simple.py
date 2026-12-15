@@ -172,13 +172,13 @@ def test_workflow_request_model_validation():
         repo_type="backend",
         force=True,
         config_overrides=ConfigOverrides(
-            claude_model="claude-3-sonnet-20240229",
+            claude_model="claude-sonnet-5-5",
             max_tokens=4000
         )
     )
     assert valid_request.repo_name == "test-repo"
     assert valid_request.force == True
-    assert valid_request.config_overrides.claude_model == "claude-3-sonnet-20240229"
+    assert valid_request.config_overrides.claude_model == "claude-sonnet-5-5"
     
     # Test validation errors
     with pytest.raises(ValidationError):

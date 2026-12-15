@@ -60,16 +60,17 @@ if [[ "$1" == "h" ]] || [[ "$1" == "help" ]]; then
     echo "  force                                    Forces investigation ignoring cache"
     echo "  force-section SECTION_NAME               Force re-execution of specific section"
     echo "  model MODEL_NAME                         Override Claude model to use"
-    echo "  max-tokens NUMBER                        Override max tokens (100-100000)"
+    echo "  max-tokens NUMBER                        Override max tokens (100-21000)"
     echo "  type TYPE                                Override repository type"
     echo "  dry-run                                  Show what would be executed without running"
     echo "  h, help                                  Show this help message"
     echo ""
     echo "Valid Claude models:"
-    echo "  claude-3-5-sonnet-20241022 (default)"
-    echo "  claude-3-opus-20240229"
-    echo "  claude-3-sonnet-20240229"
-    echo "  claude-3-haiku-20241022"
+    echo "  claude-sonnet-5-5 (default)"
+    echo "  claude-opus-5-5"
+    echo "  claude-haiku-5-5"
+    echo "  claude-fable-5-2"
+    echo "  Bedrock IDs such as us.anthropic.claude-sonnet-5-5; full list: src/model_ids.py"
     echo ""
     echo "Valid repository types:"
     echo "  generic, backend, frontend, mobile, infra-as-code, libraries"
@@ -81,7 +82,7 @@ if [[ "$1" == "h" ]] || [[ "$1" == "help" ]]; then
     echo "  mise single is-odd force                # Force investigation of is-odd"
     echo "  mise single force                             # Force investigation of default (is-odd)"
     echo "  mise single force-section monitoring          # Force only monitoring section"
-    echo "  mise single model claude-3-haiku-20241022     # Use default repo with different model"
+    echo "  mise single model claude-haiku-5-5     # Use default repo with different model"
     echo "  mise single is-odd type libraries max-tokens 5000"
     echo ""
     kill $SERVER_PID 2>/dev/null
@@ -149,8 +150,8 @@ for arg in $ARGS_TO_PROCESS; do
                 CLAUDE_MODEL_NEXT=false
             elif [ "$MAX_TOKENS_NEXT" = true ]; then
                 # Validate max tokens
-                if ! [[ "$arg" =~ ^[0-9]+$ ]] || [ "$arg" -lt 100 ] || [ "$arg" -gt 100000 ]; then
-                    echo "❌ Error: max-tokens must be a number between 100 and 100000"
+                if ! [[ "$arg" =~ ^[0-9]+$ ]] || [ "$arg" -lt 100 ] || [ "$arg" -gt 21000 ]; then
+                    echo "❌ Error: max-tokens must be a number between 100 and 21000"
                     kill $SERVER_PID 2>/dev/null
                     exit 1
                 fi

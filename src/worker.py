@@ -25,9 +25,11 @@ def validate_environment():
 
     # Validate Claude configuration
     try:
-        claude_model = os.getenv('CLAUDE_MODEL', Config.CLAUDE_MODEL)
-        Config.validate_claude_model(claude_model)
-        logger.info(f"  ✓ Claude model: {claude_model}")
+        from model_ids import resolve_model_id
+        claude_model = Config.CLAUDE_MODEL  # ANTHROPIC_MODEL, then CLAUDE_MODEL, then the default
+        use_bedrock_model = os.getenv('CLAUDE_PROVIDER') == 'bedrock' or os.getenv('CLAUDE_CODE_USE_BEDROCK') == '1'
+        model_id = resolve_model_id(claude_model, use_bedrock_model)
+        logger.info(f"  ✓ Claude model: {claude_model}" + (f" ({model_id})" if model_id != claude_model else ""))
     except ValueError as e:
         errors.append(f"Invalid Claude model: {e}")
 
@@ -214,8 +216,9 @@ async def main():
     - TEMPORAL_API_KEY: Temporal Cloud API key (optional, for cloud deployment)
     - PROMPT_CONTEXT_STORAGE: Storage backend (default: auto)
     - DYNAMODB_TABLE_NAME: DynamoDB table name (recommended for production)
-    - CLAUDE_MODEL: Claude model to use (default: claude-sonnet-4-20250514)
-    - MAX_TOKENS: Maximum tokens per request (default: 6000)
+    - ANTHROPIC_MODEL or CLAUDE_MODEL: Claude model to use (default: claude-sonnet-5-5;
+      known IDs and the Bedrock map are in model_ids.py)
+    - MAX_TOKENS: Maximum tokens per request (default: 16000)
     """
     # Validate environment before starting
     errors, warnings = validate_environment()

@@ -112,8 +112,8 @@ echo "CHUNK_SIZE:$CHUNK_SIZE"
         # Test scenarios for both scripts
         test_scenarios = [
             # Basic model override
-            (['model', 'claude-3-opus-20240229'], {
-                'CLAUDE_MODEL': 'claude-3-opus-20240229',
+            (['model', 'claude-opus-5-5'], {
+                'CLAUDE_MODEL': 'claude-opus-5-5',
                 'FORCE_FLAG': '',
                 'MAX_TOKENS': '',
                 'SLEEP_HOURS': ''
@@ -140,16 +140,16 @@ echo "CHUNK_SIZE:$CHUNK_SIZE"
                 'MAX_TOKENS': ''
             }),
             # Combined arguments
-            (['force', 'model', 'claude-3-5-sonnet-20241022', 'max-tokens', '6000', 'sleep-hours', '1.5'], {
+            (['force', 'model', 'claude-sonnet-5-5', 'max-tokens', '6000', 'sleep-hours', '1.5'], {
                 'FORCE_FLAG': '--force',
-                'CLAUDE_MODEL': 'claude-3-5-sonnet-20241022',
+                'CLAUDE_MODEL': 'claude-sonnet-5-5',
                 'MAX_TOKENS': '6000',
                 'SLEEP_HOURS': '1.5'
             }),
             # Mixed order arguments
-            (['sleep-hours', '2', 'force', 'max-tokens', '4000', 'model', 'claude-3-haiku-20241022'], {
+            (['sleep-hours', '2', 'force', 'max-tokens', '4000', 'model', 'claude-haiku-5-5'], {
                 'FORCE_FLAG': '--force',
-                'CLAUDE_MODEL': 'claude-3-haiku-20241022',
+                'CLAUDE_MODEL': 'claude-haiku-5-5',
                 'MAX_TOKENS': '4000',
                 'SLEEP_HOURS': '2'
             }),
@@ -185,12 +185,12 @@ echo "CHUNK_SIZE:$CHUNK_SIZE"
     def test_valid_claude_models_both_scripts(self, full_script, investigate_script):
         """Test with various valid Claude model names on both scripts."""
         valid_models = [
-            'claude-3-5-sonnet-20241022',
-            'claude-3-5-haiku-20241022',
-            'claude-3-opus-20240229',
-            'claude-3-sonnet-20240229',
-            'claude-3-haiku-20240307',
-            'claude-sonnet-4-20250514'
+            'claude-sonnet-5-5',
+            'claude-opus-5-5',
+            'claude-haiku-5-5',
+            'claude-fable-5-2',
+            'claude-sonnet-4-6',
+            'us.anthropic.claude-sonnet-5-5'
         ]
         
         for script_name, script_path in [("full.sh", full_script), ("investigate.sh", investigate_script)]:
@@ -224,20 +224,20 @@ echo "CHUNK_SIZE:$CHUNK_SIZE"
                 'SLEEP_HOURS': '0.1'
             }),
             # Cheap model for development
-            (['model', 'claude-3-haiku-20241022', 'max-tokens', '3000'], {
-                'CLAUDE_MODEL': 'claude-3-haiku-20241022',
+            (['model', 'claude-haiku-5-5', 'max-tokens', '3000'], {
+                'CLAUDE_MODEL': 'claude-haiku-5-5',
                 'MAX_TOKENS': '3000'
             }),
             # Production settings
-            (['model', 'claude-3-opus-20240229', 'max-tokens', '8000', 'sleep-hours', '24'], {
-                'CLAUDE_MODEL': 'claude-3-opus-20240229',
+            (['model', 'claude-opus-5-5', 'max-tokens', '8000', 'sleep-hours', '24'], {
+                'CLAUDE_MODEL': 'claude-opus-5-5',
                 'MAX_TOKENS': '8000',
                 'SLEEP_HOURS': '24'
             }),
             # Force with custom model and timing
-            (['force', 'model', 'claude-3-5-sonnet-20241022', 'sleep-hours', '2.5'], {
+            (['force', 'model', 'claude-sonnet-5-5', 'sleep-hours', '2.5'], {
                 'FORCE_FLAG': '--force',
-                'CLAUDE_MODEL': 'claude-3-5-sonnet-20241022',
+                'CLAUDE_MODEL': 'claude-sonnet-5-5',
                 'SLEEP_HOURS': '2.5'
             }),
             # Custom chunk size for parallel processing
@@ -246,9 +246,9 @@ echo "CHUNK_SIZE:$CHUNK_SIZE"
                 'SLEEP_HOURS': '1'
             }),
             # All overrides combined
-            (['force', 'model', 'claude-3-opus-20240229', 'max-tokens', '8000', 'sleep-hours', '12', 'chunk-size', '6'], {
+            (['force', 'model', 'claude-opus-5-5', 'max-tokens', '8000', 'sleep-hours', '12', 'chunk-size', '6'], {
                 'FORCE_FLAG': '--force',
-                'CLAUDE_MODEL': 'claude-3-opus-20240229',
+                'CLAUDE_MODEL': 'claude-opus-5-5',
                 'MAX_TOKENS': '8000',
                 'SLEEP_HOURS': '12',
                 'CHUNK_SIZE': '6'

@@ -97,18 +97,13 @@ class TestBedrockAdapter:
                 assert model_id == "us.anthropic.claude-haiku-4-5-20251001-v1:0"
 
     def test_bedrock_model_mapping_unmapped_model(self):
-        """Test that unmapped models are returned as-is with an info message."""
+        """An unknown model is an error on Bedrock, not passed through as-is."""
         with patch.dict(os.environ, {'CLAUDE_PROVIDER': 'bedrock'}):
             with patch('anthropic.AnthropicBedrock'):
-                mock_logger = Mock()
-                analyzer = ClaudeAnalyzer("test-api-key", mock_logger)
+                analyzer = ClaudeAnalyzer("test-api-key", Mock())
 
-                model_id = analyzer._get_model_id("claude-unknown-model")
-
-                assert model_id == "claude-unknown-model"
-                mock_logger.info.assert_called_with(
-                    "No Bedrock mapping for claude-unknown-model, using as-is"
-                )
+                with pytest.raises(ValueError, match="Unknown Claude model 'claude-unknown-model'"):
+                    analyzer._get_model_id("claude-unknown-model")
 
     def test_standard_api_model_id_passthrough(self):
         """Test that standard API returns model names as-is."""
@@ -131,7 +126,8 @@ class TestBedrockAdapter:
         with patch.dict(os.environ, {'CLAUDE_PROVIDER': 'bedrock', 'AWS_DEFAULT_REGION': 'us-east-1'}):
             mock_client = Mock()
             mock_response = Mock()
-            mock_response.content = [Mock(text="Test analysis result")]
+            mock_response.content = [Mock(type="text", text="Test analysis result")]
+            mock_response.stop_reason = "end_turn"
             mock_client.messages.create.return_value = mock_response
             mock_bedrock.return_value = mock_client
 
@@ -156,7 +152,8 @@ class TestBedrockAdapter:
         with patch.dict(os.environ, {}, clear=True):
             mock_client = Mock()
             mock_response = Mock()
-            mock_response.content = [Mock(text="Test analysis result")]
+            mock_response.content = [Mock(type="text", text="Test analysis result")]
+            mock_response.stop_reason = "end_turn"
             mock_client.messages.create.return_value = mock_response
             mock_anthropic.return_value = mock_client
 
@@ -176,19 +173,13 @@ class TestBedrockAdapter:
             assert result == "Test analysis result"
 
     def test_all_bedrock_model_mappings_present(self):
-        """Test that all valid Claude models have Bedrock mappings."""
+        """Every known plain model ID maps to a us.anthropic.* Bedrock ID."""
         with patch.dict(os.environ, {'CLAUDE_PROVIDER': 'bedrock'}):
             with patch('anthropic.AnthropicBedrock'):
-                from investigator.core.config import Config
+                from model_ids import BEDROCK_MODEL_IDS
 
-                mock_logger = Mock()
-                analyzer = ClaudeAnalyzer("test-api-key", mock_logger)
+                analyzer = ClaudeAnalyzer("test-api-key", Mock())
 
-                # Check that all valid models have mappings
-                for model in Config.VALID_CLAUDE_MODELS:
-                    model_id = analyzer._get_model_id(model)
-                    assert model_id.startswith("us.anthropic.")
-                    # Newer models use short-form IDs (e.g. us.anthropic.claude-opus-4-6)
-                    # Older models include version suffix (-v1:0)
-                    # Both are valid Bedrock model identifiers
-                    assert "claude" in model_id, f"claude not in {model_id}"
+                for model, bedrock_id in BEDROCK_MODEL_IDS.items():
+                    assert analyzer._get_model_id(model) == bedrock_id
+                    assert bedrock_id.startswith("us.anthropic.claude-"), bedrock_id

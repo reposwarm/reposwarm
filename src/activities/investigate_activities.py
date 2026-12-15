@@ -1233,6 +1233,9 @@ async def analyze_with_claude_context(input_params: AnalyzeWithClaudeInput) -> A
         
     except Exception as e:
         activity.logger.error(f"Claude analysis failed: {str(e)}")
+        if type(e).__name__ == "TruncatedResponseError":
+            # Same input and max_tokens would stop again: fail the step, do not retry.
+            raise _non_retryable(f"Failed to analyze with Claude: {str(e)}") from e
         raise Exception(f"Failed to analyze with Claude: {str(e)}") from e
 
 

@@ -121,7 +121,8 @@ The version field should be removed from the top only."""
         mock_anthropic.return_value = mock_client
         
         mock_response = Mock()
-        mock_response.content = [Mock(text="Analysis result")]
+        mock_response.content = [Mock(type="text", text="Analysis result")]
+        mock_response.stop_reason = "end_turn"
         mock_client.messages.create.return_value = mock_response
         
         # Create analyzer with mocked client

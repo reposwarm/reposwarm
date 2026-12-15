@@ -284,7 +284,7 @@ class ConfigVerifier:
     def _check_claude_model(self) -> Tuple[str, str, str, str]:
         """Check Claude model configuration."""
         try:
-            claude_model = os.getenv('CLAUDE_MODEL', self.config.CLAUDE_MODEL)
+            claude_model = self.config.CLAUDE_MODEL  # ANTHROPIC_MODEL, then CLAUDE_MODEL, then the default
             Config.validate_claude_model(claude_model)
             self._add_success(f"Claude model: {claude_model}")
             return "✅", "Model", claude_model, "Valid"

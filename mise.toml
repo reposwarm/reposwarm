@@ -109,7 +109,7 @@ production-workflow = "scripts/workflow.sh"
 # Arguments (can be used in any order):
 #   force                 Forces investigation of all repos ignoring cache
 #   model MODEL_NAME      Override Claude model to use
-#   max-tokens NUMBER     Override max tokens (100-100000)
+#   max-tokens NUMBER     Override max tokens (100-21000)
 #   sleep-hours NUMBER    Override hours between executions (0.01-168, supports decimals)
 #   chunk-size NUMBER     Override number of repos to process in parallel (1-20)
 #   dry-run              Show what would be executed without running
@@ -119,7 +119,7 @@ production-workflow = "scripts/workflow.sh"
 #   mise investigate-all force                        # Force investigation
 #   mise investigate-all chunk-size 4                 # Process 4 repos in parallel
 #   mise investigate-all force sleep-hours 12 chunk-size 10  # Force with custom settings
-#   mise investigate-all dry-run model claude-3-haiku-20241022  # Test configuration
+#   mise investigate-all dry-run model claude-haiku-5-5  # Test configuration
 # Use when: bulk repository analysis, testing multiple repos locally, or development workflow testing
 investigate-all = "scripts/full.sh"
 
@@ -134,7 +134,7 @@ investigate-all = "scripts/full.sh"
 # Arguments (can be used in any order):
 #   force                 Forces investigation ignoring cache
 #   model MODEL_NAME      Override Claude model to use
-#   max-tokens NUMBER     Override max tokens (100-100000)
+#   max-tokens NUMBER     Override max tokens (100-21000)
 #   type TYPE             Override repository type
 #   dry-run              Show what would be executed without running
 #   h, help              Show help message
@@ -142,7 +142,7 @@ investigate-all = "scripts/full.sh"
 #   mise investigate-one                                    # Investigate is-odd repository
 #   mise investigate-one is-even                             # Investigate is-even repository
 #   mise investigate-one force                              # Force investigation of is-odd
-#   mise investigate-one is-odd force model claude-3-haiku-20241022
+#   mise investigate-one is-odd force model claude-haiku-5-5
 #   mise investigate-one https://github.com/user/repo type libraries
 # Use when: testing specific repositories, debugging analysis issues, or quick repository evaluation
 investigate-one = "scripts/single.sh $@"
@@ -445,7 +445,7 @@ monitor-workflow-retry = "scripts/query-status-retry.sh $1"
 # Arguments (can be used in any order):
 #   force                 Forces investigation of all repos ignoring cache
 #   model MODEL_NAME      Override Claude model to use
-#   max-tokens NUMBER     Override max tokens (100-100000)
+#   max-tokens NUMBER     Override max tokens (100-21000)
 #   sleep-hours NUMBER    Override hours between executions (0.01-168, supports decimals)
 #   chunk-size NUMBER     Override number of repos to process in parallel (1-20)
 #   dry-run              Show what would be executed without running
@@ -455,7 +455,7 @@ monitor-workflow-retry = "scripts/query-status-retry.sh $1"
 #   mise investigate-production force                        # Force investigation
 #   mise investigate-production chunk-size 4                 # Process 4 repos in parallel
 #   mise investigate-production force sleep-hours 12 chunk-size 10  # Force with custom settings
-#   mise investigate-production dry-run model claude-3-haiku-20241022  # Test configuration
+#   mise investigate-production dry-run model claude-haiku-5-5  # Test configuration
 # Use when: production deployment testing, scheduled repository monitoring, or cloud-based investigation runs
 investigate-production = "scripts/investigate.sh $@"
 
@@ -466,7 +466,7 @@ investigate-production = "scripts/investigate.sh $@"
 # Arguments (can be used in any order):
 #   force                 Forces investigation ignoring cache
 #   model MODEL_NAME      Override Claude model to use
-#   max-tokens NUMBER     Override max tokens (100-100000)
+#   max-tokens NUMBER     Override max tokens (100-21000)
 #   type TYPE             Override repository type (generic, backend, frontend, mobile, infra-as-code, libraries)
 #   dry-run              Show what would be executed without running
 #   h                    Show help message
@@ -474,9 +474,9 @@ investigate-production = "scripts/investigate.sh $@"
 #   mise investigate-production-one is-odd                           # Investigate 'is-odd' from repos.json
 #   mise investigate-production-one https://github.com/user/repo    # Investigate direct URL
 #   mise investigate-production-one is-odd force                     # Force investigation
-#   mise investigate-production-one is-odd model claude-3-opus-20240229 max-tokens 8000
+#   mise investigate-production-one is-odd model claude-opus-5-5 max-tokens 8000
 #   mise investigate-production-one is-odd type libraries              # Override repository type
-#   mise investigate-production-one is-odd dry-run force model claude-3-haiku-20241022
+#   mise investigate-production-one is-odd dry-run force model claude-haiku-5-5
 # Use when: targeted repository analysis in production, specific repo investigation, or cloud-based single repository testing
 investigate-production-one = "scripts/investigate-single.sh $@"
 
@@ -553,7 +553,7 @@ test-health-check = """
 # Arguments (can be used in any order):
 #   force                 Forces investigation of all repos ignoring cache
 #   model MODEL_NAME      Override Claude model to use
-#   max-tokens NUMBER     Override max tokens (100-100000)
+#   max-tokens NUMBER     Override max tokens (100-21000)
 #   sleep-hours NUMBER    Override hours between executions (0.01-168, supports decimals)
 #   chunk-size NUMBER     Override number of repos to process in parallel (1-20)
 #   dry-run              Show what would be executed without running
@@ -563,7 +563,7 @@ test-health-check = """
 #   mise investigate-production-docker force                        # Force investigation
 #   mise investigate-production-docker chunk-size 4                 # Process 4 repos in parallel
 #   mise investigate-production-docker force sleep-hours 12 chunk-size 10  # Force with custom settings
-#   mise investigate-production-docker dry-run model claude-3-haiku-20241022  # Test configuration
+#   mise investigate-production-docker dry-run model claude-haiku-5-5  # Test configuration
 # Use when: testing containerized workflows, simulating production deployment, or Docker-based development
 investigate-production-docker = "scripts/full-docker.sh $@"
 

@@ -4,30 +4,25 @@ Configuration constants for the Claude Investigator.
 
 import os
 
+try:
+    from model_ids import DEFAULT_MODEL, MAX_NONSTREAMING_TOKENS, validate_model_id
+except ImportError:  # imported as src.investigator... without src on sys.path
+    from src.model_ids import DEFAULT_MODEL, MAX_NONSTREAMING_TOKENS, validate_model_id
+
 
 class Config:
     """Configuration constants for the investigator."""
     
-    # Claude API settings - read from env, with sensible defaults
-    CLAUDE_MODEL = os.getenv('ANTHROPIC_MODEL') or os.getenv('CLAUDE_MODEL') or "claude-sonnet-4-6-20260120"
-    MAX_TOKENS = int(os.getenv('MAX_TOKENS', '6000'))
-    
-    # Valid Claude model names for validation (4.x models only)
-    # See: https://platform.claude.com/docs/en/about-claude/models/overview
-    VALID_CLAUDE_MODELS = [
-        # Claude 4.6 (current)
-        "claude-opus-4-6-20260120",
-        "claude-sonnet-4-6-20260120",
-        # Claude 4.5
-        "claude-sonnet-4-5-20250929",
-        "claude-haiku-4-5-20251001",
-        "claude-opus-4-5-20251101",
-        "claude-opus-4-1-20250805",
-        # Claude 4.0 (legacy)
-        "claude-sonnet-4-20250514",
-        "claude-opus-4-20250514",
-    ]
-    
+    # Claude API settings - read from env, with sensible defaults.
+    # Model IDs, their validation and the Bedrock map live in src/model_ids.py.
+    CLAUDE_MODEL = os.getenv('ANTHROPIC_MODEL') or os.getenv('CLAUDE_MODEL') or DEFAULT_MODEL
+    # 16000 leaves room for adaptive thinking, which current models run by
+    # default and which counts toward max_tokens.
+    MAX_TOKENS = int(os.getenv('MAX_TOKENS', '16000'))
+    # The SDK refuses non-streaming requests whose max_tokens implies more
+    # than 10 minutes (about 21333 tokens); analyses are non-streaming.
+    MAX_TOKENS_LIMIT = MAX_NONSTREAMING_TOKENS
+
     # File settings
     ANALYSIS_FILE = "arch.md"
     
@@ -132,24 +127,14 @@ class Config:
     
     @staticmethod
     def validate_claude_model(model_name: str) -> str:
-        """Validate and return claude model name.
-        
-        Args:
-            model_name: The model name to validate
-            
-        Returns:
-            The validated model name
-            
+        """Validate a Claude model ID (Claude API or Bedrock form).
+
+        See model_ids.validate_model_id.
+
         Raises:
-            ValueError: If model name is not in VALID_CLAUDE_MODELS
+            ValueError: If the model ID is empty, retired or unknown
         """
-        if model_name not in Config.VALID_CLAUDE_MODELS:
-            # Allow Bedrock model IDs (e.g. us.anthropic.claude-sonnet-4-20250514-v1:0) to pass through
-            if model_name.startswith(('us.anthropic.', 'anthropic.')):
-                return model_name
-            valid_models_str = ", ".join(Config.VALID_CLAUDE_MODELS)
-            raise ValueError(f"Invalid Claude model '{model_name}'. Valid models: {valid_models_str}")
-        return model_name
+        return validate_model_id(model_name)
     
     @staticmethod
     def validate_max_tokens(tokens: int) -> int:
@@ -162,10 +147,10 @@ class Config:
             The validated max tokens value
             
         Raises:
-            ValueError: If tokens is not in valid range (100-100000)
+            ValueError: If tokens is not in valid range (100-MAX_TOKENS_LIMIT)
         """
-        if not isinstance(tokens, int) or tokens < 100 or tokens > 100000:
-            raise ValueError(f"Invalid max_tokens '{tokens}'. Must be integer between 100 and 100000")
+        if not isinstance(tokens, int) or tokens < 100 or tokens > Config.MAX_TOKENS_LIMIT:
+            raise ValueError(f"Invalid max_tokens '{tokens}'. Must be integer between 100 and {Config.MAX_TOKENS_LIMIT}")
         return tokens
     
     @staticmethod
