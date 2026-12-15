@@ -89,12 +89,12 @@ class TestClaudeConfigOverrides:
     def test_valid_config_overrides_creation(self):
         """Test creating valid ClaudeConfigOverrides."""
         config = ClaudeConfigOverrides(
-            claude_model="claude-3-sonnet-20240229",
+            claude_model="claude-sonnet-5-5",
             max_tokens=4000,
             temperature=0.1
         )
         
-        assert config.claude_model == "claude-3-sonnet-20240229"
+        assert config.claude_model == "claude-sonnet-5-5"
         assert config.max_tokens == 4000
         assert config.temperature == 0.1
     
@@ -156,7 +156,7 @@ class TestAnalyzeWithClaudeInput:
             prompt_version="1"
         )
         config = ClaudeConfigOverrides(
-            claude_model="claude-3-sonnet-20240229",
+            claude_model="claude-sonnet-5-5",
             max_tokens=4000
         )
         
@@ -315,7 +315,7 @@ class TestModelIntegration:
         
         # Create config overrides
         config = ClaudeConfigOverrides(
-            claude_model="claude-3-sonnet-20240229",
+            claude_model="claude-sonnet-5-5",
             max_tokens=8000,
             temperature=0.2
         )
@@ -346,6 +346,6 @@ class TestModelIntegration:
         
         # Verify all models are valid
         assert input_model.context_dict.repo_name == "my-awesome-repo"
-        assert input_model.config_overrides.claude_model == "claude-3-sonnet-20240229"
+        assert input_model.config_overrides.claude_model == "claude-sonnet-5-5"
         assert output_model.context.result_reference_key == "result_xyz789"
         assert output_model.result_length == 2500

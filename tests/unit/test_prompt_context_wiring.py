@@ -132,7 +132,8 @@ class TestAnalyzerSendsContext(unittest.TestCase):
     def setUp(self):
         self.analyzer = ClaudeAnalyzer("test-api-key", Mock())
         response = Mock()
-        response.content = [Mock(text="result")]
+        response.content = [Mock(type="text", text="result")]
+        response.stop_reason = "end_turn"
         self.analyzer.client = Mock()
         self.analyzer.client.messages.create.return_value = response
 

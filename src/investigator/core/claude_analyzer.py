@@ -6,12 +6,39 @@ import os
 from typing import Optional
 from .config import Config
 
+try:
+    from model_ids import BEDROCK_MODEL_IDS, resolve_model_id
+except ImportError:  # imported as src.investigator... without src on sys.path
+    from src.model_ids import BEDROCK_MODEL_IDS, resolve_model_id
+
 
 CONTEXT_PLACEHOLDER = "{previous_context}"
 
 # The shared prompts end with this block. A missing context placeholder is
 # put before it, so the context comes before the repository data.
 REPO_STRUCTURE_SECTION = "\n---\n\n## Repository Structure and Files"
+
+
+class NonRetryableAnalysisError(Exception):
+    """An analysis error that the same request cannot fix on a retry.
+
+    The activity reports these to Temporal as non-retryable.
+    """
+
+
+class TruncatedResponseError(NonRetryableAnalysisError):
+    """Claude stopped at max_tokens, so the analysis is incomplete.
+
+    Retrying with the same max_tokens is likely to stop again, so the
+    activity reports this as non-retryable instead of saving the text.
+    """
+
+
+# API errors that a retry of the same request cannot fix (bad request, unknown
+# model, bad credentials, no access). Rate limits, 5xx and timeouts stay
+# retryable.
+_NON_RETRYABLE_API_ERRORS = ("BadRequestError", "NotFoundError", "AuthenticationError",
+                             "PermissionDeniedError", "UnprocessableEntityError")
 
 
 def ensure_context_placeholder(prompt_template: str, previous_context: Optional[str],
@@ -51,17 +78,8 @@ def ensure_context_placeholder(prompt_template: str, previous_context: Optional[
 class ClaudeAnalyzer:
     """Handles Claude API interactions for analysis."""
 
-    # Model mapping from standard Claude model names to Bedrock model IDs
-    BEDROCK_MODEL_MAPPING = {
-        "claude-opus-4-6-20260120": "us.anthropic.claude-opus-4-6",
-        "claude-opus-4-5-20251101": "us.anthropic.claude-opus-4-5-20251101-v1:0",
-        "claude-opus-4-1-20250805": "us.anthropic.claude-opus-4-1-20250805-v1:0",
-        "claude-sonnet-4-6-20260120": "us.anthropic.claude-sonnet-4-6",
-        "claude-sonnet-4-5-20250929": "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-        "claude-sonnet-4-20250514": "us.anthropic.claude-sonnet-4-20250514-v1:0",
-        "claude-haiku-4-5-20251001": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
-        "claude-opus-4-20250514": "us.anthropic.claude-opus-4-20250514-v1:0",
-    }
+    # Plain model ID -> Bedrock ID. One table for the whole repo: src/model_ids.py
+    BEDROCK_MODEL_MAPPING = BEDROCK_MODEL_IDS
 
     def __init__(self, api_key: str, logger):
         self.logger = logger
@@ -82,26 +100,20 @@ class ClaudeAnalyzer:
     
     def _get_model_id(self, model_name: str) -> str:
         """
-        Get the appropriate model ID for the current provider.
+        Get the model ID to send to the current provider.
 
-        For Bedrock, converts standard Claude model names to Bedrock model IDs.
-        For standard API, returns the model name as-is.
+        On Bedrock, a plain Claude model ID becomes its Bedrock ID and a
+        Bedrock ID or ARN is kept. On the Claude API, the plain ID is kept.
 
-        Args:
-            model_name: Standard Claude model name
-
-        Returns:
-            Model ID appropriate for the current provider
+        Raises:
+            ValueError: If the model is unknown, retired, or does not fit the
+                provider (no silent fallback to the name as given)
         """
-        if self.use_bedrock:
-            bedrock_model = self.BEDROCK_MODEL_MAPPING.get(model_name)
-            if bedrock_model:
-                self.logger.debug(f"Mapped {model_name} to Bedrock model {bedrock_model}")
-                return bedrock_model
-            else:
-                self.logger.info(f"No Bedrock mapping for {model_name}, using as-is")
-                return model_name
-        return model_name
+        model_id = resolve_model_id(model_name, self.use_bedrock,
+                                    via_proxy=bool(os.getenv('ANTHROPIC_BASE_URL')))
+        if model_id != model_name:
+            self.logger.debug(f"Mapped {model_name} to Bedrock model {model_id}")
+        return model_id
 
     def clean_prompt(self, prompt_template: str) -> str:
         """
@@ -176,14 +188,17 @@ class ClaudeAnalyzer:
         self.logger.debug(f"Prompt created ({len(prompt)} characters)")
         self.logger.debug(f"Prompt preview (first 1000 chars): {prompt[:1000]}...")
         
+        # Use config overrides or defaults
+        claude_model = config_overrides.get("claude_model") or Config.CLAUDE_MODEL
+        max_tokens = config_overrides.get("max_tokens") or Config.MAX_TOKENS
+
+        # Get the appropriate model ID for the current provider
         try:
-            # Use config overrides or defaults
-            claude_model = config_overrides.get("claude_model") or Config.CLAUDE_MODEL
-            max_tokens = config_overrides.get("max_tokens") or Config.MAX_TOKENS
-
-            # Get the appropriate model ID for the current provider
             model_id = self._get_model_id(claude_model)
+        except ValueError as e:
+            raise NonRetryableAnalysisError(str(e)) from e
 
+        try:
             self.logger.info("Sending analysis request to Claude API")
             self.logger.debug(f"Using model: {model_id}, max_tokens: {max_tokens}")
 
@@ -192,16 +207,43 @@ class ClaudeAnalyzer:
                 max_tokens=max_tokens,
                 messages=[{"role": "user", "content": prompt}]
             )
-            
-            analysis_text = response.content[0].text
-            self.logger.info(f"Received analysis from Claude ({len(analysis_text)} characters)")
-            self.logger.debug(f"Analysis preview (first 1000 chars): {analysis_text[:1000]}...")
-            
-            return analysis_text
-            
         except Exception as e:
             self.logger.error(f"Claude API request failed: {str(e)}")
-            raise Exception(f"Failed to get analysis from Claude: {str(e)}")
+            import anthropic
+            if isinstance(e, tuple(getattr(anthropic, name) for name in _NON_RETRYABLE_API_ERRORS)):
+                raise NonRetryableAnalysisError(f"Failed to get analysis from Claude: {str(e)}") from e
+            raise Exception(f"Failed to get analysis from Claude: {str(e)}") from e
+
+        # Read only the text blocks: a response can also hold thinking blocks.
+        analysis_text = "".join(
+            block.text for block in response.content if getattr(block, "type", None) == "text"
+        )
+
+        if response.stop_reason == "max_tokens":
+            message = (
+                f"Claude stopped at max_tokens={max_tokens} (model {model_id}); the analysis is "
+                f"incomplete ({len(analysis_text)} characters) and was not saved. "
+                f"Raise MAX_TOKENS (or the max_tokens override) and run the step again."
+            )
+            self.logger.error(message)
+            self.logger.debug(f"Truncated text (first 1000 chars): {analysis_text[:1000]}")
+            raise TruncatedResponseError(message)
+
+        if response.stop_reason not in ("end_turn", "stop_sequence"):
+            # refusal, model_context_window_exceeded, pause_turn, tool_use: the
+            # same request would stop the same way.
+            message = f"Claude stopped with stop_reason={response.stop_reason!r} (model {model_id}); no analysis saved."
+            self.logger.error(message)
+            raise NonRetryableAnalysisError(message)
+
+        if not analysis_text:
+            raise NonRetryableAnalysisError(
+                f"Claude returned no text (model {model_id}, stop_reason {response.stop_reason!r})")
+
+        self.logger.info(f"Received analysis from Claude ({len(analysis_text)} characters)")
+        self.logger.debug(f"Analysis preview (first 1000 chars): {analysis_text[:1000]}...")
+
+        return analysis_text
     
     def analyze_structure(self, repo_structure: str, prompt_template: str) -> str:
         """

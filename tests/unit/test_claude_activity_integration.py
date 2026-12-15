@@ -51,7 +51,7 @@ class TestAnalyzeWithClaudeContextIntegration:
         )
         
         config = ClaudeConfigOverrides(
-            claude_model="claude-3-sonnet-20240229",
+            claude_model="claude-sonnet-5-5",
             max_tokens=4000,
             temperature=0.1
         )
@@ -73,7 +73,7 @@ class TestAnalyzeWithClaudeContextIntegration:
         assert context_dict['data_reference_key'] == "data_123"
         assert context_dict['prompt_version'] == "2"
         
-        assert config_overrides['claude_model'] == "claude-3-sonnet-20240229"
+        assert config_overrides['claude_model'] == "claude-sonnet-5-5"
         assert config_overrides['max_tokens'] == 4000
         assert config_overrides['temperature'] == 0.1
         

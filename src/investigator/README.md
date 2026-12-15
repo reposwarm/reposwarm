@@ -174,7 +174,7 @@ python investigator.py https://github.com/username/example-repo "" DEBUG
 2024-01-15 10:30:21 - investigator - DEBUG - Creating analysis prompt for Claude
 2024-01-15 10:30:21 - investigator - DEBUG - Prompt created (2,847 characters)
 2024-01-15 10:30:21 - investigator - INFO - Sending analysis request to Claude API
-2024-01-15 10:30:21 - investigator - DEBUG - Using model: claude-3-5-sonnet-20241022, max_tokens: 4000
+2024-01-15 10:30:21 - investigator - DEBUG - Using model: claude-sonnet-5-5, max_tokens: 16000
 2024-01-15 10:30:45 - investigator - INFO - Received analysis from Claude (3,892 characters)
 2024-01-15 10:30:45 - investigator - DEBUG - Analysis preview: # Repository Architecture Analysis
 

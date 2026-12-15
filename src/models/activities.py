@@ -166,7 +166,7 @@ class PromptContextDict(BaseModel):
 
 class ClaudeConfigOverrides(BaseModel):
     """Configuration overrides for Claude API calls."""
-    claude_model: Optional[str] = Field(None, description="Claude model to use (e.g., claude-3-sonnet-20240229)")
+    claude_model: Optional[str] = Field(None, description="Claude model to use (e.g., claude-sonnet-5-5)")
     max_tokens: Optional[int] = Field(None, ge=1, le=200000, description="Maximum tokens for Claude response")
     temperature: Optional[float] = Field(None, ge=0.0, le=1.0, description="Temperature for Claude response")
     force_section: Optional[str] = Field(None, description="Step name whose prompt cache is bypassed, or '__all__'")

@@ -76,7 +76,7 @@ That's it. The CLI handles setup, configuration, investigation, diagnostics, and
 If using Amazon Bedrock, the worker needs these env vars (set automatically by the CLI):
 - `CLAUDE_CODE_USE_BEDROCK=1`
 - `AWS_REGION=us-east-1` (or your region)
-- `ANTHROPIC_MODEL=us.anthropic.claude-sonnet-4-20250514-v1:0` (or your preferred model)
+- `ANTHROPIC_MODEL=us.anthropic.claude-sonnet-5-5` (the default `claude-sonnet-5-5` is mapped to this ID; known IDs and the Bedrock map are in `src/model_ids.py`)
 
 Auth options: IAM role (recommended), access keys, AWS profile, or Bedrock API keys.
 See [CLI docs](https://github.com/reposwarm/reposwarm-cli#-configure-llm-provider) for setup.

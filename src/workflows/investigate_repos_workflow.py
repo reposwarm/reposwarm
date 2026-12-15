@@ -2,6 +2,7 @@
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
+from temporalio.exceptions import ApplicationError
 from activities.investigate_activities import read_repos_config, update_repos_list
 from workflows.investigate_single_repo_workflow import InvestigateSingleRepoWorkflow
 from workflow_config import WorkflowConfig
@@ -18,6 +19,15 @@ import asyncio
 from typing import Optional
 
 logger = logging.getLogger(__name__)
+
+
+def _invalid_request(field: str, error: ValueError) -> ApplicationError:
+    """Fail the workflow once for a bad request value.
+
+    A plain ValueError raised in workflow code fails only the workflow task,
+    which Temporal retries without end, so the run would hang in RUNNING.
+    """
+    return ApplicationError(f"Invalid {field} in request: {error}", type="InvalidRequest", non_retryable=True)
 
 @workflow.defn
 class InvestigateReposWorkflow:
@@ -62,7 +72,7 @@ class InvestigateReposWorkflow:
                     logger.info(f"🔧 Claude model override: {config_overrides.claude_model}")
                 except ValueError as e:
                     logger.error(f"Invalid claude_model in request: {e}")
-                    raise
+                    raise _invalid_request("claude_model", e) from e
             
             if request.max_tokens:
                 try:
@@ -70,7 +80,7 @@ class InvestigateReposWorkflow:
                     logger.info(f"🔧 Max tokens override: {config_overrides.max_tokens}")
                 except ValueError as e:
                     logger.error(f"Invalid max_tokens in request: {e}")
-                    raise
+                    raise _invalid_request("max_tokens", e) from e
             
             if request.sleep_hours:
                 try:
@@ -78,7 +88,7 @@ class InvestigateReposWorkflow:
                     logger.info(f"🔧 Sleep hours override: {config_overrides.sleep_hours} hours")
                 except ValueError as e:
                     logger.error(f"Invalid sleep_hours in request: {e}")
-                    raise
+                    raise _invalid_request("sleep_hours", e) from e
             
             if request.chunk_size:
                 try:
@@ -86,7 +96,7 @@ class InvestigateReposWorkflow:
                     logger.info(f"🔧 Chunk size override: {config_overrides.chunk_size} repos")
                 except ValueError as e:
                     logger.error(f"Invalid chunk_size in request: {e}")
-                    raise
+                    raise _invalid_request("chunk_size", e) from e
             
             if force_first_run and iteration_count == 0:
                 logger.info("🚀 Force flag detected - will force investigation of all repositories on first run")
