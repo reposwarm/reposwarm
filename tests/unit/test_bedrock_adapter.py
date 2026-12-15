@@ -62,7 +62,7 @@ class TestBedrockAdapter:
 
     def test_bedrock_model_mapping_opus(self):
         """Test that Bedrock model mapping works correctly for Opus models."""
-        with patch.dict(os.environ, {'CLAUDE_PROVIDER': 'bedrock'}):
+        with patch.dict(os.environ, {'CLAUDE_PROVIDER': 'bedrock', 'AWS_REGION': 'us-east-1'}):  # US output (CORE-8)
             with patch('anthropic.AnthropicBedrock'):
                 mock_logger = Mock()
                 analyzer = ClaudeAnalyzer("test-api-key", mock_logger)
@@ -76,7 +76,7 @@ class TestBedrockAdapter:
 
     def test_bedrock_model_mapping_sonnet(self):
         """Test that Bedrock model mapping works correctly for Sonnet models."""
-        with patch.dict(os.environ, {'CLAUDE_PROVIDER': 'bedrock'}):
+        with patch.dict(os.environ, {'CLAUDE_PROVIDER': 'bedrock', 'AWS_REGION': 'us-east-1'}):  # US output (CORE-8)
             with patch('anthropic.AnthropicBedrock'):
                 mock_logger = Mock()
                 analyzer = ClaudeAnalyzer("test-api-key", mock_logger)
@@ -87,7 +87,7 @@ class TestBedrockAdapter:
 
     def test_bedrock_model_mapping_haiku(self):
         """Test that Bedrock model mapping works correctly for Haiku models."""
-        with patch.dict(os.environ, {'CLAUDE_PROVIDER': 'bedrock'}):
+        with patch.dict(os.environ, {'CLAUDE_PROVIDER': 'bedrock', 'AWS_REGION': 'us-east-1'}):  # US output (CORE-8)
             with patch('anthropic.AnthropicBedrock'):
                 mock_logger = Mock()
                 analyzer = ClaudeAnalyzer("test-api-key", mock_logger)
@@ -98,7 +98,7 @@ class TestBedrockAdapter:
 
     def test_bedrock_model_mapping_unmapped_model(self):
         """An unknown model is an error on Bedrock, not passed through as-is."""
-        with patch.dict(os.environ, {'CLAUDE_PROVIDER': 'bedrock'}):
+        with patch.dict(os.environ, {'CLAUDE_PROVIDER': 'bedrock', 'AWS_REGION': 'us-east-1'}):  # US output (CORE-8)
             with patch('anthropic.AnthropicBedrock'):
                 analyzer = ClaudeAnalyzer("test-api-key", Mock())
 
@@ -174,7 +174,7 @@ class TestBedrockAdapter:
 
     def test_all_bedrock_model_mappings_present(self):
         """Every known plain model ID maps to a us.anthropic.* Bedrock ID."""
-        with patch.dict(os.environ, {'CLAUDE_PROVIDER': 'bedrock'}):
+        with patch.dict(os.environ, {'CLAUDE_PROVIDER': 'bedrock', 'AWS_REGION': 'us-east-1'}):  # US output (CORE-8)
             with patch('anthropic.AnthropicBedrock'):
                 from model_ids import BEDROCK_MODEL_IDS
 
