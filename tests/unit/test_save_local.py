@@ -10,23 +10,23 @@ from unittest.mock import patch, MagicMock, PropertyMock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'src'))
 
 
-# Mock the temporalio activity module before importing
-mock_activity = MagicMock()
-mock_activity.logger = MagicMock()
-mock_activity.heartbeat = MagicMock()
-mock_activity.defn = lambda f: f  # passthrough decorator
-
-mock_temporalio = MagicMock()
-mock_temporalio.activity = mock_activity
-
-sys.modules['temporalio'] = mock_temporalio
-sys.modules['temporalio.activity'] = mock_activity
-
-
 from activities.investigate_activities import _save_to_arch_hub_local, save_to_arch_hub
 
 
 PATCH_TARGET = "investigator.core.config.Config"
+
+
+@pytest.fixture(autouse=True)
+def mock_activity():
+    """Run the activity code outside a Temporal activity context.
+
+    Patch only the module's activity reference: replacing
+    sys.modules['temporalio'] here would break every later import of
+    temporalio in the same pytest run (tests/integration).
+    """
+    fake = MagicMock()
+    with patch("activities.investigate_activities.activity", fake):
+        yield fake
 
 
 class TestSaveToArchHubLocal:

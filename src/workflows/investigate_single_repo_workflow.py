@@ -2,6 +2,7 @@ import sys
 import os
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from pydantic import ValidationError
 from temporalio import workflow
 from temporalio.common import RetryPolicy
 from datetime import timedelta, datetime
@@ -50,7 +51,10 @@ from models import (
 logger = logging.getLogger(__name__)
 
 
-@workflow.defn
+# Bad input fails the workflow once. Without this, the pydantic
+# ValidationError raised while decoding the input (or building a model in
+# run) fails only the workflow task, which Temporal retries without end.
+@workflow.defn(failure_exception_types=[ValidationError])
 class InvestigateSingleRepoWorkflow:
     """Child workflow that wraps a single-repo investigation activity."""
     

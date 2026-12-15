@@ -1,5 +1,6 @@
 # No file system operations in workflows - they must be done in activities
 
+from pydantic import ValidationError
 from temporalio import workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ApplicationError
@@ -29,7 +30,10 @@ def _invalid_request(field: str, error: ValueError) -> ApplicationError:
     """
     return ApplicationError(f"Invalid {field} in request: {error}", type="InvalidRequest", non_retryable=True)
 
-@workflow.defn
+# Bad input fails the workflow once. Without this, the pydantic
+# ValidationError raised while decoding the input (or building a model in
+# run) fails only the workflow task, which Temporal retries without end.
+@workflow.defn(failure_exception_types=[ValidationError])
 class InvestigateReposWorkflow:
     """Workflow that investigates multiple repositories from repos.json."""
 
@@ -52,17 +56,18 @@ class InvestigateReposWorkflow:
         force_first_run = False
         config_overrides = ConfigOverrides()
         
-        if request:
-            # Handle dict to Pydantic model conversion if needed
-            if isinstance(request, dict):
-                logger.info("⚠️  Converting dict to InvestigateReposRequest Pydantic model")
+        if request is not None:
+            # Temporal uses the type hints only when the argument count matches
+            # run's parameters, so a one-argument start arrives as raw JSON (a
+            # dict, or any other JSON value). Validate it here: a bad value
+            # raises ValidationError, which fails the workflow once.
+            if not isinstance(request, InvestigateReposRequest):
                 try:
-                    request = InvestigateReposRequest(**request)
-                    logger.info("✅ Successfully converted dict to InvestigateReposRequest")
-                except Exception as e:
-                    logger.error(f"❌ Failed to convert dict to InvestigateReposRequest: {e}")
+                    request = InvestigateReposRequest.model_validate(request)
+                except ValidationError as e:
+                    logger.error(f"❌ Invalid InvestigateReposRequest: {e}")
                     raise
-            
+
             force_first_run = request.force
             
             # Extract and validate config overrides
