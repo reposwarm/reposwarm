@@ -1,0 +1,156 @@
+"""Bedrock model IDs resolve to an inference profile that exists in the
+worker's region (CORE-8).
+
+OBSERVED below is written from `aws bedrock list-inference-profiles
+--type-equals SYSTEM_DEFINED --region <r>` (2026-12-15), independently of
+the table in src/model_ids.py, so a wrong rule there fails these tests.
+"""
+
+import os
+import sys
+from unittest.mock import Mock, patch
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'src'))
+
+import model_ids  # noqa: E402
+from model_ids import BEDROCK_MODEL_IDS, resolve_model_id  # noqa: E402
+from investigator.core.claude_analyzer import ClaudeAnalyzer, NonRetryableAnalysisError  # noqa: E402
+
+# The agreed model table: plain ID -> Bedrock model part.
+TABLE = {
+    "claude-sonnet-5-5": "anthropic.claude-sonnet-5-5",
+    "claude-opus-5-5": "anthropic.claude-opus-5-5",
+    "claude-haiku-5-5": "anthropic.claude-haiku-5-5",
+    "claude-fable-5-2": "anthropic.claude-fable-5-2",
+    "claude-sonnet-4-6": "anthropic.claude-sonnet-4-6",
+    "claude-opus-4-6": "anthropic.claude-opus-4-6-v1",
+}
+# Deprecated aliases the worker still takes, by plain ID.
+ALIASES = {"claude-sonnet-4-6": "claude-sonnet-4-6-20260120", "claude-opus-4-6": "claude-opus-4-6-20260120"}
+
+ALL6 = set(TABLE.values())
+_US = {m: {"us", "global"} for m in ALL6}
+_EU = {m: {"global"} | ({"eu"} if m != "anthropic.claude-fable-5-2" else set()) for m in ALL6}
+_AU = {m: {"global"} | ({"au"} if m != "anthropic.claude-fable-5-2" else set()) for m in ALL6}
+_JP_HAS = {"anthropic.claude-sonnet-5-5", "anthropic.claude-opus-5-5",
+           "anthropic.claude-haiku-5-5", "anthropic.claude-sonnet-4-6"}
+_JP = {m: {"global"} | ({"jp"} if m in _JP_HAS else set()) for m in ALL6}
+_CA = {m: {"us", "global"} | ({"ca"} if m in {"anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5"} else set())
+       for m in ALL6}
+_GLOBAL_ONLY = {m: {"global"} for m in ALL6}
+
+# region -> (own geo prefix, table model -> prefixes that exist there)
+OBSERVED = {
+    "us-east-1": ("us", _US), "us-east-2": ("us", _US), "us-west-1": ("us", _US), "us-west-2": ("us", _US),
+    "ca-central-1": ("ca", _CA),
+    "eu-west-1": ("eu", _EU), "eu-west-2": ("eu", _EU), "eu-west-3": ("eu", _EU),
+    "eu-central-1": ("eu", _EU), "eu-north-1": ("eu", _EU),
+    "ap-southeast-2": ("au", _AU),
+    "ap-northeast-1": ("jp", _JP), "ap-northeast-3": ("jp", _JP),
+    "ap-south-1": ("in", _GLOBAL_ONLY),  # in. exists, but for none of the table models
+    "ap-northeast-2": (None, _GLOBAL_ONLY), "ap-southeast-1": (None, _GLOBAL_ONLY),
+    "sa-east-1": (None, _GLOBAL_ONLY),
+}
+US_REGIONS = ["us-east-1", "us-east-2", "us-west-1", "us-west-2"]
+
+
+def _shapes(plain):
+    """Every input shape that names this model: plain, alias, us. profile ID."""
+    yield plain
+    if plain in ALIASES:
+        yield ALIASES[plain]
+    yield f"us.{TABLE[plain]}"
+
+
+CASES = [(region, plain, given) for region in OBSERVED for plain in TABLE for given in _shapes(plain)]
+
+
+@pytest.mark.parametrize("region,plain,given", CASES)
+def test_resolves_to_a_profile_that_exists_in_the_region(region, plain, given):
+    geo, have = OBSERVED[region]
+    model = TABLE[plain]
+    resolved = resolve_model_id(given, use_bedrock=True, region=region)
+    prefix, _, part = resolved.partition(".")
+    assert part == model, "same model, never a different one"
+    assert prefix in have[model], f"{resolved} does not exist in {region}"
+    if region in US_REGIONS:
+        assert resolved == f"us.{model}"
+    else:
+        assert prefix == (geo if geo in have[model] else "global")
+
+
+@pytest.mark.parametrize("region", US_REGIONS + ["", None, "us-gov-west-1", "us-gov-east-1", "cn-north-1",
+                                                 "cn-northwest-1"])
+@pytest.mark.parametrize("plain", sorted(BEDROCK_MODEL_IDS))
+def test_us_govcloud_china_and_no_region_keep_mains_output(region, plain):
+    assert resolve_model_id(plain, use_bedrock=True, region=region) == BEDROCK_MODEL_IDS[plain]
+    us_id = BEDROCK_MODEL_IDS[plain]
+    assert resolve_model_id(us_id, use_bedrock=True, region=region) == us_id
+
+
+def test_default_region_argument_is_mains_behaviour():
+    assert resolve_model_id("claude-sonnet-5-5", use_bedrock=True) == "us.anthropic.claude-sonnet-5-5"
+
+
+@pytest.mark.parametrize("given", [
+    "eu.anthropic.claude-sonnet-5-5",
+    "global.anthropic.claude-fable-5-2",
+    "apac.anthropic.claude-sonnet-4-6",
+    "anthropic.claude-sonnet-5-5",
+    "arn:aws:bedrock:eu-west-1:123456789012:inference-profile/us.anthropic.claude-sonnet-5-5",
+    "arn:aws:bedrock:eu-west-1:123456789012:application-inference-profile/abc123",
+    "arn:aws:bedrock:eu-west-1::foundation-model/anthropic.claude-sonnet-5-5",
+])
+def test_explicit_prefix_or_arn_is_passed_through(given):
+    assert resolve_model_id(given, use_bedrock=True, region="eu-west-1") == given
+
+
+def test_upper_case_and_padded_region_are_read_as_lower_case():
+    assert resolve_model_id("claude-sonnet-5-5", True, region=" EU-WEST-1 ") == "eu.anthropic.claude-sonnet-5-5"
+
+
+def test_unknown_commercial_region_gets_global():
+    assert resolve_model_id("claude-sonnet-5-5", True, region="me-central-1") == "global.anthropic.claude-sonnet-5-5"
+
+
+def test_model_with_no_profile_in_region_fails_naming_model_and_region():
+    # Opus 4.1 has only us. profiles (no eu. and no global.).
+    with pytest.raises(ValueError) as err:
+        resolve_model_id("claude-opus-4-1-20250805", True, region="eu-west-1")
+    assert "claude-opus-4-1-20250805" in str(err.value) and "eu-west-1" in str(err.value)
+
+
+def test_claude_api_and_proxy_ignore_the_region():
+    assert resolve_model_id("claude-sonnet-5-5", False, region="eu-west-1") == "claude-sonnet-5-5"
+    with pytest.raises(ValueError, match="Bedrock ID"):
+        resolve_model_id("us.anthropic.claude-sonnet-5-5", False, region="eu-west-1")
+    assert resolve_model_id("claude-sonnet-5-5", False, via_proxy=True, region="eu-west-1") == "claude-sonnet-5-5"
+    assert resolve_model_id("us.anthropic.claude-sonnet-5-5", False, via_proxy=True,
+                            region="eu-west-1") == "us.anthropic.claude-sonnet-5-5"
+
+
+@pytest.mark.parametrize("env,expected", [
+    ({"AWS_REGION": "eu-west-1"}, "eu.anthropic.claude-sonnet-5-5"),
+    ({"AWS_DEFAULT_REGION": "ap-southeast-2"}, "au.anthropic.claude-sonnet-5-5"),
+    ({"AWS_REGION": "sa-east-1", "AWS_DEFAULT_REGION": "eu-west-1"}, "global.anthropic.claude-sonnet-5-5"),
+    ({}, "us.anthropic.claude-sonnet-5-5"),
+])
+def test_analyzer_uses_the_bedrock_client_region(env, expected):
+    with patch.dict(os.environ, {"CLAUDE_CODE_USE_BEDROCK": "1", **env}, clear=True):
+        with patch("anthropic.AnthropicBedrock") as bedrock:
+            analyzer = ClaudeAnalyzer("unused", Mock())
+            assert analyzer._get_model_id("claude-sonnet-5-5") == expected
+            bedrock.assert_called_once_with(aws_region=model_ids.bedrock_region())
+
+
+def test_analyzer_fails_once_when_no_profile_exists():
+    with patch.dict(os.environ, {"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "eu-west-1"}, clear=True):
+        with patch("anthropic.AnthropicBedrock"):
+            analyzer = ClaudeAnalyzer("unused", Mock())
+            with patch.object(analyzer, "client") as client:
+                with pytest.raises(NonRetryableAnalysisError, match="eu-west-1"):
+                    analyzer.analyze_with_context("p {repo_structure}", "s",
+                                                  config_overrides={"claude_model": "claude-opus-4-1-20250805"})
+                client.messages.create.assert_not_called()

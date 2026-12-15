@@ -7,9 +7,9 @@ from typing import Optional
 from .config import Config
 
 try:
-    from model_ids import BEDROCK_MODEL_IDS, resolve_model_id
+    from model_ids import BEDROCK_MODEL_IDS, bedrock_region, resolve_model_id
 except ImportError:  # imported as src.investigator... without src on sys.path
-    from src.model_ids import BEDROCK_MODEL_IDS, resolve_model_id
+    from src.model_ids import BEDROCK_MODEL_IDS, bedrock_region, resolve_model_id
 
 
 CONTEXT_PLACEHOLDER = "{previous_context}"
@@ -90,10 +90,12 @@ class ClaudeAnalyzer:
 
         if self.use_bedrock:
             from anthropic import AnthropicBedrock
-            aws_region = os.getenv('AWS_REGION', os.getenv('AWS_DEFAULT_REGION', 'us-east-1'))
+            aws_region = bedrock_region()
+            self.aws_region = aws_region
             self.client = AnthropicBedrock(aws_region=aws_region)
             self.logger.info(f"Using Bedrock provider in region {aws_region}")
         else:
+            self.aws_region = None
             from anthropic import Anthropic
             self.client = Anthropic(api_key=api_key)
             self.logger.info("Using standard Anthropic API")
@@ -110,7 +112,8 @@ class ClaudeAnalyzer:
                 provider (no silent fallback to the name as given)
         """
         model_id = resolve_model_id(model_name, self.use_bedrock,
-                                    via_proxy=bool(os.getenv('ANTHROPIC_BASE_URL')))
+                                    via_proxy=bool(os.getenv('ANTHROPIC_BASE_URL')),
+                                    region=self.aws_region)
         if model_id != model_name:
             self.logger.debug(f"Mapped {model_name} to Bedrock model {model_id}")
         return model_id

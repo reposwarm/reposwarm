@@ -14,9 +14,11 @@ Sources (read 2026-12-15):
   (every us.anthropic.* ID below was ACTIVE) and
   `aws bedrock list-foundation-models --by-provider anthropic --region us-east-1`
   (Sonnet 4.5, Opus 4.5 and Opus 4.1 are LEGACY there).
+- Which profiles exist outside the US: see BEDROCK_REGION_PROFILES.
 """
 
 import logging
+import os
 import re
 
 _log = logging.getLogger(__name__)
@@ -107,6 +109,78 @@ _BEDROCK_ARN = re.compile(
 )
 
 
+# Bedrock system-defined inference profiles per region, read with
+# `aws bedrock list-inference-profiles --type-equals SYSTEM_DEFINED --region <r>`
+# on 2026-12-15 in 17 commercial regions. Region -> (its own geo prefix, the
+# models with a profile of that prefix there). The `us.` IDs above exist only
+# in US regions (and ca-central-1), so outside the US a `us.` ID is changed to
+# the region's own prefix where that profile exists, else to `global.`.
+# shortcut: a static list; re-read it when a model or region is added.
+_EU_MODELS = frozenset({
+    "anthropic.claude-opus-5-5", "anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5",
+    "anthropic.claude-opus-5", "anthropic.claude-sonnet-5", "anthropic.claude-opus-4-8",
+    "anthropic.claude-opus-4-7", "anthropic.claude-opus-4-6-v1", "anthropic.claude-sonnet-4-6",
+    "anthropic.claude-haiku-4-5-20251001-v1:0", "anthropic.claude-opus-4-5-20251101-v1:0",
+    "anthropic.claude-sonnet-4-5-20250929-v1:0",
+})
+_JP_MODELS = frozenset({
+    "anthropic.claude-opus-5-5", "anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5",
+    "anthropic.claude-opus-4-8", "anthropic.claude-opus-4-7", "anthropic.claude-sonnet-4-6",
+    "anthropic.claude-haiku-4-5-20251001-v1:0", "anthropic.claude-sonnet-4-5-20250929-v1:0",
+})
+_AU_MODELS = _EU_MODELS - {"anthropic.claude-opus-4-5-20251101-v1:0"}
+BEDROCK_REGION_PROFILES = {
+    "eu-west-1": ("eu", _EU_MODELS),
+    "eu-west-2": ("eu", _EU_MODELS),
+    "eu-west-3": ("eu", _EU_MODELS),
+    "eu-central-1": ("eu", _EU_MODELS),
+    "eu-north-1": ("eu", _EU_MODELS),
+    "ap-northeast-1": ("jp", _JP_MODELS),
+    "ap-northeast-3": ("jp", _JP_MODELS),
+    "ap-southeast-2": ("au", _AU_MODELS),
+    "ca-central-1": ("ca", frozenset({"anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5"})),
+    "ap-south-1": ("in", frozenset({"anthropic.claude-opus-5", "anthropic.claude-sonnet-5",
+                                    "anthropic.claude-haiku-4-5-20251001-v1:0"})),
+    "ap-northeast-2": (None, frozenset()),
+    "ap-southeast-1": (None, frozenset()),
+    "sa-east-1": (None, frozenset()),
+}
+# `global.` profiles: the same list in all 17 regions, every model we map but Opus 4.1.
+BEDROCK_GLOBAL_MODELS = BEDROCK_MODELS - {"anthropic.claude-opus-4-1-20250805-v1:0"}
+
+
+def bedrock_region() -> str:
+    """The region the worker's Bedrock client uses (same lookup as ClaudeAnalyzer)."""
+    return os.getenv('AWS_REGION', os.getenv('AWS_DEFAULT_REGION', 'us-east-1'))
+
+
+def _profile_for_region(model_name: str, bedrock_id: str, region) -> str:
+    """Return a `us.` Bedrock ID as the profile for the same model in `region`.
+
+    Any other ID is returned unchanged. US regions (including GovCloud), China,
+    other non-commercial partitions and an empty region keep the ID as before.
+    A commercial region not in BEDROCK_REGION_PROFILES gets `global.`.
+
+    Raises:
+        ValueError: when the model has no profile in the region.
+    """
+    match = _BEDROCK_ID.match(bedrock_id)
+    region = (region or "").strip().lower()
+    if not match or match.group(1) != "us" or not region:
+        return bedrock_id
+    if region.startswith(("us-", "cn-", "eusc-")) or "-iso" in region:
+        return bedrock_id
+    model = match.group(2)
+    geo, geo_models = BEDROCK_REGION_PROFILES.get(region, (None, frozenset()))
+    if model in geo_models:
+        return f"{geo}.{model}"
+    if model in BEDROCK_GLOBAL_MODELS:
+        return f"global.{model}"
+    raise ValueError(f"Claude model {model_name!r} has no Bedrock inference profile in region "
+                     f"{region!r} (no {geo + '. or ' if geo else ''}global. profile for {model!r}). "
+                     f"Use another model, such as {DEFAULT_MODEL}, or another region")
+
+
 def is_bedrock_model_id(model_name: str) -> bool:
     """True for a Bedrock model ID, inference profile ID or Bedrock ARN (shape only)."""
     return bool(_BEDROCK_ID.match(model_name) or _BEDROCK_ARN.match(model_name))
@@ -183,10 +257,14 @@ def validate_model_id(model_name) -> str:
                      f"(or a Bedrock ID such as {BEDROCK_MODEL_IDS[DEFAULT_MODEL]})")
 
 
-def resolve_model_id(model_name: str, use_bedrock: bool, via_proxy: bool = False) -> str:
+def resolve_model_id(model_name: str, use_bedrock: bool, via_proxy: bool = False,
+                     region=None) -> str:
     """Return the model ID to send to the provider in use.
 
     On Bedrock, a plain ID becomes its Bedrock ID and a Bedrock ID is kept.
+    region: the Bedrock client's region (bedrock_region()). Outside the US a
+    `us.` ID (given, or mapped from a plain ID) becomes the same model's profile
+    in that region; other prefixes and ARNs are kept. See _profile_for_region.
     On the Claude API, the plain ID is kept and a Bedrock ID is an error.
     A deprecated alias resolves to its model, with a warning.
 
@@ -211,9 +289,10 @@ def resolve_model_id(model_name: str, use_bedrock: bool, via_proxy: bool = False
                          f"using {target!r}. Set ANTHROPIC_MODEL to {target!r} or {DEFAULT_MODEL!r}.")
         model_name = target
     if use_bedrock:
-        if is_bedrock_model_id(model_name):
+        if model_name.startswith("arn:"):
             return model_name
-        return BEDROCK_MODEL_IDS[model_name]
+        bedrock_id = model_name if is_bedrock_model_id(model_name) else BEDROCK_MODEL_IDS[model_name]
+        return _profile_for_region(model_name, bedrock_id, region)
     if is_bedrock_model_id(model_name):
         raise ValueError(f"Claude model {model_name!r} is a Bedrock ID, but the provider is the "
                          f"Claude API. Set CLAUDE_PROVIDER=bedrock, or use a plain ID such as "
