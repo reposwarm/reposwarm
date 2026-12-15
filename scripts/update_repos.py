@@ -129,7 +129,8 @@ def has_recent_activity(repo: Dict, org_name: str, token: Optional[str] = None, 
         True if the repository has recent commits, False otherwise
     """
     headers = {
-        "Accept": "application/vnd.github.v3+json"
+        "Accept": "application/vnd.github.v3+json",
+        "X-GitHub-Api-Version": "2026-03-10"
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -174,7 +175,8 @@ def fetch_all_organization_repos(org_name: str, token: Optional[str] = None) -> 
         List of repository data dictionaries
     """
     headers = {
-        "Accept": "application/vnd.github.v3+json"
+        "Accept": "application/vnd.github.v3+json",
+        "X-GitHub-Api-Version": "2026-03-10"
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
