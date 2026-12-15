@@ -9,3 +9,4 @@ existing:creds@bitbucket
 :azure-pat-token@dev.azure.com
 user:existing-pat@dev.azure.com
 :azure-pat-token@org.visualstudio.com
+x-access-token:sekrit-token-123@127.0.0.1
