@@ -101,3 +101,22 @@ async def test_good_entry_still_runs_after_a_bad_one():
     assert status == WorkflowExecutionStatus.RUNNING
     assert _children(events) == ["investigate-single-repo-good"]
     assert EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED not in _types(events)
+
+
+async def test_bad_entry_log_line_has_no_url_password(caplog):
+    # The ValidationError text quotes the URL (input_value=...); the log line must not (R8-1).
+    import logging
+    fake_pw = "Zq9FAKEpw7"
+    caplog.set_level(logging.DEBUG)
+    status, events = await _run_until(
+        # Long enough (> 50 chars) that pydantic cuts the input in the middle with `...`.
+        {"bad": {"url": f"ssh://git:{fake_pw}ABCDEFGHIJKLMNOPQRSTUVWXYZ@github.com/example/bad.git"}},
+        lambda ev: EventType.EVENT_TYPE_TIMER_STARTED in _types(ev))
+
+    assert status == WorkflowExecutionStatus.RUNNING
+    lines = [r.getMessage() for r in caplog.records if "Invalid repos.json entry" in r.getMessage()]
+    assert lines and all("Repository URL must start with" in line for line in lines)
+    # The SDK's own DEBUG lines print activity payloads (the repo list): in the worker the
+    # log handler's UserinfoFilter scrubs those; caplog's handler has no filter.
+    ours = [r for r in caplog.records if not r.name.startswith("temporalio.worker")]
+    assert [r.getMessage() for r in ours if fake_pw[:4] in r.getMessage()] == []

@@ -32,6 +32,7 @@ from activities.investigation_cache_activities import (
 )
 from activities.dynamodb_health_check_activity import check_dynamodb_health
 from activities.clone_location import REPO_MISSING
+from utils.log_safety import without_userinfo
 from investigator.core.analysis_results_collector import AnalysisResultsCollector
 from models import (
     AnalyzeWithClaudeInput, 
@@ -332,7 +333,7 @@ class InvestigateSingleRepoWorkflow:
     async def _check_cache(self, repo_name: str, repo_url: str, repo_path: str, prompt_versions: Optional[Dict[str, str]] = None) -> Dict:
         """Check if repository needs investigation using DynamoDB cache."""
         workflow.logger.info(f"🔍 WORKFLOW: Starting cache check for {repo_name}")
-        workflow.logger.info(f"   repo_url: {repo_url}")
+        workflow.logger.info(f"   repo_url: {without_userinfo(repo_url)}")
         workflow.logger.info(f"   repo_path: {repo_path}")
         if prompt_versions:
             workflow.logger.info(f"   prompt_versions: {len(prompt_versions)} prompts provided")

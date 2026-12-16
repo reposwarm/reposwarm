@@ -7,6 +7,7 @@ from temporalio.exceptions import ApplicationError
 from activities.investigate_activities import read_repos_config, update_repos_list
 from workflows.investigate_single_repo_workflow import InvestigateSingleRepoWorkflow
 from workflow_config import WorkflowConfig
+from utils.log_safety import without_userinfo
 from models import (
     InvestigateReposRequest,
     InvestigateReposResult,
@@ -297,7 +298,7 @@ class InvestigateReposWorkflow:
                         config_overrides=config_overrides
                     )
                 except ValidationError as e:
-                    logger.error(f"Chunk {chunk_num}: ✗ Invalid repos.json entry for {repo_name}: {e}")
+                    logger.error(f"Chunk {chunk_num}: ✗ Invalid repos.json entry for {repo_name}: {without_userinfo(e)}")
                     all_results.append(InvestigateSingleRepoResult(
                         status="failed",
                         repo_name=repo_name,

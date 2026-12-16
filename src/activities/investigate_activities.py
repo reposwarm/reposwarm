@@ -14,6 +14,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from models import AnalyzeWithClaudeInput, AnalyzeWithClaudeOutput, PromptContextDict
 from activities import clone_location
 from activities.clone_location import require_clone
+from utils.log_safety import without_userinfo
 # One kill path for every git command of a clone job, the first clone included (CORE-18).
 from utils.git_process import _GitGroups, _group_alive, _kill_group, _run_git  # noqa: F401
 
@@ -871,7 +872,7 @@ async def save_to_arch_hub(arch_files: list) -> dict:
             repo_url = Config.get_arch_hub_repo_url()
             repo_dir = os.path.join(temp_dir, Config.ARCH_HUB_REPO_NAME)
             
-            activity.logger.info(f"Cloning repository: {repo_url}")
+            activity.logger.info(f"Cloning repository: {without_userinfo(repo_url)}")
             
             # Use GitRepositoryManager which handles GitHub token authentication
             git_manager = GitRepositoryManager(activity.logger)
@@ -1559,7 +1560,8 @@ def _new_clone_dir(repo_url: str) -> str:
     """A new dir for one clone; unique, so parallel runs of one repo never share it."""
     import uuid
     from investigator.core.utils import Utils
-    return os.path.join(_clone_root(), f"{Utils.extract_repo_name(repo_url)}_{str(uuid.uuid4())[:8]}")
+    # The path is logged: a URL with no path would put its userinfo in the dir name.
+    return os.path.join(_clone_root(), f"{Utils.extract_repo_name(without_userinfo(repo_url))}_{str(uuid.uuid4())[:8]}")
 
 
 def _checkout_commit(repo_url: str, repo_path: str, commit: str, groups: Optional["_GitGroups"] = None) -> None:
@@ -1582,7 +1584,7 @@ def _checkout_commit(repo_url: str, repo_path: str, commit: str, groups: Optiona
 
 
 def repo_name_for_log(repo_url: str) -> str:
-    return repo_url.rstrip("/").rsplit("/", 1)[-1]
+    return without_userinfo(repo_url.rstrip("/").rsplit("/", 1)[-1])
 
 
 COMMIT_GONE = "CommitGone"  # a re-clone cannot check out the run's commit (force-push, deleted branch)
@@ -1622,7 +1624,7 @@ def _clone_repository_sync(repo_url: str, repo_name: str, repo_dir: Optional[str
             temp_dir = repo_dir
         except Exception as e:
             last_error = e
-            activity.logger.warning(f"Normal clone failed: {str(e)}")
+            activity.logger.warning(f"Normal clone failed: {without_userinfo(e)}")
             
             # Check if it's a resource issue (exit code -9 or similar)
             if "exit code(-9)" in str(e) or "Killed" in str(e):
@@ -1638,7 +1640,7 @@ def _clone_repository_sync(repo_url: str, repo_name: str, repo_dir: Optional[str
                     repo_path = _shallow_clone_repository(repo_url, repo_dir, depth=1, logger=logger, groups=groups)
                     temp_dir = repo_dir
                 except Exception as shallow_error:
-                    activity.logger.warning(f"Shallow clone with depth=1 failed: {str(shallow_error)}")
+                    activity.logger.warning(f"Shallow clone with depth=1 failed: {without_userinfo(shallow_error)}")
                     
                     # Clean up failed attempt
                     if os.path.exists(repo_dir):
@@ -1670,8 +1672,10 @@ def _clone_repository_sync(repo_url: str, repo_name: str, repo_dir: Optional[str
         }
         
     except Exception as e:
-        activity.logger.error(f"Failed to clone repository {repo_name}: {str(e)}")
-        raise Exception(f"Failed to clone repository: {str(e)}") from e
+        activity.logger.error(f"Failed to clone repository {repo_name}: {without_userinfo(e)}")
+        # from None: the chained error's own text (a git command line or stderr) would reach
+        # the failure and the SDK's traceback log unscrubbed.
+        raise Exception(f"Failed to clone repository: {without_userinfo(e)}") from None
 
 
 def _shallow_clone_repository(repo_url: str, target_dir: str, depth: int = 1, logger=None,
@@ -1719,6 +1723,7 @@ def _shallow_clone_repository(repo_url: str, target_dir: str, depth: int = 1, lo
     log_cmd = ' '.join(cmd)
     if github_token and github_token in log_cmd:
         log_cmd = log_cmd.replace(github_token, '***HIDDEN***')
+    log_cmd = without_userinfo(log_cmd)
     if logger:
         logger.debug(f"Clone command: {log_cmd}")
     
@@ -1732,7 +1737,7 @@ def _shallow_clone_repository(repo_url: str, target_dir: str, depth: int = 1, lo
         error_msg = result.stderr
         if github_token and github_token in error_msg:
             error_msg = error_msg.replace(github_token, '***HIDDEN***')
-        raise Exception(f"Shallow clone failed: {error_msg}")
+        raise Exception(f"Shallow clone failed: {without_userinfo(error_msg)}")
     
     return target_dir
 
@@ -1786,7 +1791,7 @@ def _minimal_clone_repository(repo_url: str, target_dir: str, logger=None,
         safe_url = repo_url
         if github_token and github_token in auth_url:
             safe_url = auth_url.replace(github_token, '***HIDDEN***')
-        logger.debug(f"Adding remote origin: {safe_url}")
+        logger.debug(f"Adding remote origin: {without_userinfo(safe_url)}")
     run(['remote', 'add', 'origin', auth_url])
     
     # Configure to minimize memory usage
@@ -1814,7 +1819,7 @@ def _minimal_clone_repository(repo_url: str, target_dir: str, logger=None,
         error_msg = result.stderr
         if github_token and github_token in error_msg:
             error_msg = error_msg.replace(github_token, '***HIDDEN***')
-        raise Exception(f"Minimal fetch failed: {error_msg}")
+        raise Exception(f"Minimal fetch failed: {without_userinfo(error_msg)}")
     
     # Checkout the fetched branch
     run(['checkout', 'FETCH_HEAD'], 600)
