@@ -333,3 +333,35 @@ def test_rev_parse_through_the_runner_still_works(tmp_path):
     subprocess.run(["git", "init", "-q", str(tmp_path / "r")], check=True)
     result = git_process._run_git(["git", "-C", str(tmp_path / "r"), "rev-parse", "--git-dir"], 5, text=True)
     assert result.returncode == 0 and result.stdout.strip() == ".git"
+
+
+# --- found by a blind review of the first head ---------------------------------------------------
+
+def test_a_secret_inside_a_longer_one_hides_none_of_the_longer():
+    env = {"REPOSWARM_GIT_PASSWORD": "abcdefgh", "GITHUB_TOKEN": "abcdefgh-XYZ12345"}
+    assert "XYZ12345" not in git_process._safe_stderr("fatal: abcdefgh-XYZ12345\n", env)
+
+
+def test_a_secret_read_with_a_trailing_newline_is_masked():
+    out = git_process._safe_stderr("fatal: ghp_SECRET123 bad\n", {"GITHUB_TOKEN": "ghp_SECRET123\n"})
+    assert "ghp_SECRET123" not in out
+
+
+def test_a_secret_that_matches_the_cut_line_is_masked_there_too():
+    out = git_process._safe_stderr("x" * 5000, {"GITHUB_TOKEN": "earlier", "GITLAB_TOKEN": "1000"})
+    assert "earlier" not in out and "1000" not in out
+
+
+def test_masking_does_not_widen_the_text_past_the_cap():
+    keep = git_process.GIT_STDERR_KEEP_CHARS
+    for text in ("a@" * 3000, "a@" * (keep // 2), "x" * keep):
+        out = git_process._safe_stderr(text, {})
+        assert len(out) <= keep + 40 and "a@" not in out
+
+
+def test_a_process_that_left_the_group_and_holds_stderr_does_not_hold_the_timeout(pids):
+    """setsid escapes the group (it is not killed, see CLAUDE.md), but the runner still returns in its bound."""
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        git_process._run_git(sh(pids, f"setsid sh -c 'echo $$ >> \"{pids}\"; exec sleep 20' & sleep 30"), 0.5)
+    assert time.monotonic() - started < 0.5 + 2 * git_process.GIT_GROUP_EXIT_WAIT_SECONDS + 1

@@ -131,9 +131,18 @@ def _run_git(cmd: list, timeout: float, groups: Optional[_GitGroups] = None, env
             # reaped git (a decode error), _kill_group sends nothing.
             _kill_group(proc)
             try:
-                proc.communicate()
+                # Bounded: a process that left the group (setsid) may hold git's pipes open.
+                proc.communicate(timeout=GIT_GROUP_EXIT_WAIT_SECONDS)
             except Exception:
-                pass
+                for pipe in (proc.stdout, proc.stderr):
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=GIT_GROUP_EXIT_WAIT_SECONDS)  # the killed leader
+                except Exception:
+                    pass
             raise
     finally:
         with groups.lock:
@@ -147,21 +156,32 @@ def _safe_stderr(err, env: dict):
     """git's stderr with the secret values of env masked, cut to its last GIT_STDERR_KEEP_CHARS
     characters, then with every URL userinfo (user:password@) masked by log_safety.
 
-    The env secrets are masked before the cut, so a cut never leaves part of one. A URL whose
-    scheme the cut removed still loses its userinfo: log_safety also masks a bare `word@`.
+    The env secrets are masked before the cut, so a cut never leaves part of one; longest first,
+    so a secret inside another hides none of it; and each also without surrounding whitespace (a
+    value read from a file may end in a newline). A URL whose scheme the cut removed still loses
+    its userinfo: log_safety also masks a bare `word@`. The result, with its cut line, is at most
+    GIT_STDERR_KEEP_CHARS plus that line.
     """
     from utils.log_safety import without_userinfo
     if not err:
         return err
     raw = isinstance(err, bytes)
     text = err.decode("utf-8", "surrogateescape") if raw else err
+    secrets = set()
     for name in GIT_SECRET_ENV_NAMES:
-        secret = env.get(name)
-        if secret:
-            text = text.replace(secret, "***")
-    cut = ""
-    if len(text) > GIT_STDERR_KEEP_CHARS:
-        cut = f"[{len(text) - GIT_STDERR_KEEP_CHARS} earlier characters cut]\n"
-        text = text[-GIT_STDERR_KEEP_CHARS:]
-    text = cut + without_userinfo(text, GIT_STDERR_KEEP_CHARS)
+        value = env.get(name) or ""
+        secrets.update(v for v in (value, value.strip()) if v)
+    secrets = sorted(secrets, key=len, reverse=True)
+
+    def mask(t: str) -> str:
+        for secret in secrets:
+            t = t.replace(secret, "***")
+        return t
+    text = mask(text)
+    total = len(text)
+    # Cut before log_safety (its pattern is slow on long text), and again after (masking widens).
+    text = without_userinfo(text[-GIT_STDERR_KEEP_CHARS:], GIT_STDERR_KEEP_CHARS)[-GIT_STDERR_KEEP_CHARS:]
+    if total > GIT_STDERR_KEEP_CHARS:
+        # Masked again: a secret may match the cut line's own words or count.
+        text = mask(f"[{total - GIT_STDERR_KEEP_CHARS} earlier characters cut]\n") + text
     return text.encode("utf-8", "surrogateescape") if raw else text
