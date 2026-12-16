@@ -1526,13 +1526,25 @@ async def _wait_through_cancels(job: "asyncio.Future", bound: Optional[float]) -
 
 def _clone_at_commit(repo_url: str, repo_name: str, repo_dir: str, commit: Optional[str],
                      groups: Optional["_GitGroups"] = None) -> dict:
-    """Clone, check out commit (when given) and read HEAD: one thread job, so a cancel waits for all of it."""
-    result = _clone_repository_sync(repo_url, repo_name, repo_dir, groups)
-    if commit:
-        _checkout_commit(repo_url, result["repo_path"], commit, groups)
-    # The commit the clone is at: the workflow checks a re-clone against the run's commit.
-    head = _run_git(["git", "-C", result["repo_path"], "rev-parse", "HEAD"], GIT_LOCAL_TIMEOUT_SECONDS, groups,
-                    text=True)
+    """Clone, check out commit (when given) and read HEAD: one thread job, so a cancel waits for all of it.
+
+    A job stopped (groups.kill()) before this thread starts makes no dir. One stopped while it runs
+    removes its dir here as it ends, also when the activity has stopped waiting for it (CORE-19).
+    """
+    groups = groups or _GitGroups()
+    if groups.stopped:  # the thread pool started this thread after the activity gave up
+        raise RuntimeError("The clone was abandoned before its thread started; no git command was run")
+    try:
+        result = _clone_repository_sync(repo_url, repo_name, repo_dir, groups)
+        if commit:
+            _checkout_commit(repo_url, result["repo_path"], commit, groups)
+        # The commit the clone is at: the workflow checks a re-clone against the run's commit.
+        head = _run_git(["git", "-C", result["repo_path"], "rev-parse", "HEAD"], GIT_LOCAL_TIMEOUT_SECONDS, groups,
+                        text=True)
+    except BaseException:
+        if groups.stopped:
+            shutil.rmtree(repo_dir, ignore_errors=True)
+        raise
     if head.returncode == 0:
         result["head"] = head.stdout.strip()
     return result
