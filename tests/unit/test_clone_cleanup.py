@@ -359,7 +359,7 @@ def test_no_git_command_starts_after_the_groups_were_killed():
 def test_a_finished_command_leaves_no_group_to_kill():
     groups = ia._GitGroups()
     assert ia._run_git(["git", "--version"], 5, groups).returncode == 0
-    assert groups.pgids == set()  # a later kill() never signals a reused pid
+    assert groups.procs == {}  # a later kill() never signals a reused pid
 
 
 def test_on_a_timeout_no_group_member_is_alive_when_the_caller_sees_it(hanging_git, monkeypatch):
