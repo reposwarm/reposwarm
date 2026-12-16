@@ -307,7 +307,7 @@ class TestCacheActivityIntegration:
     """Test the cache activities themselves."""
     
     @pytest.mark.asyncio
-    async def test_check_if_repo_needs_investigation_logic(self):
+    async def test_check_if_repo_needs_investigation_logic(self, tmp_path):
         """Test the logic for determining if a repo needs investigation."""
         from activities.investigation_cache_activities import (
             check_if_repo_needs_investigation
@@ -332,7 +332,7 @@ class TestCacheActivityIntegration:
                         input_params = CacheCheckInput(
                             repo_name='test-repo',
                             repo_url='https://github.com/test/repo',
-                            repo_path='/tmp/test-repo'
+                            repo_path=str(tmp_path)  # the clone must exist (CORE-12)
                         )
                         result = await check_if_repo_needs_investigation(input_params)
                         

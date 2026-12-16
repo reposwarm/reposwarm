@@ -65,6 +65,8 @@ class CloneRepositoryResult(BaseModel):
     temp_dir: str = Field(..., description="Temporary directory path")
     status: str = Field(default="success", description="Status of the operation")
     message: Optional[str] = Field(None, description="Optional status message")
+    worker_task_queue: Optional[str] = Field(None, description="Task queue only the cloning worker polls; "
+                                             "None from an older worker")
 
 
 class PromptsConfigResult(BaseModel):

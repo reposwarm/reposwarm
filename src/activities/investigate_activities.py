@@ -10,6 +10,8 @@ from typing import Optional
 # Import Pydantic models for type safety
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from models import AnalyzeWithClaudeInput, AnalyzeWithClaudeOutput, PromptContextDict
+from activities import clone_location
+from activities.clone_location import require_clone
 
 # Add parent directory to path to import investigator
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -924,7 +926,11 @@ async def save_prompt_context_activity(context_dict: dict,
         Updated context dictionary with data reference key
     """
     activity.logger.info(f"Saving prompt data for step: {context_dict.get('step_name')}")
-    
+    # No repo_path: a run scheduled before CORE-10 (tree only). With one, the
+    # clone must be here, or the model would get the bare repo name.
+    if 'repo_path' in context_dict:
+        require_clone(context_dict.get('repo_path'))
+
     try:
         # Import here to avoid workflow sandbox issues
         sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -1356,12 +1362,17 @@ async def clone_repository_activity(repo_url: str, repo_name: str) -> dict:
         
         activity.logger.info(f"Repository cloned successfully to: {repo_path}")
         
-        return {
+        result = {
             "status": "success",
             "repo_path": str(repo_path),
             "temp_dir": str(temp_dir),
             "repo_name": repo_name
         }
+        # The queue only this process polls: the workflow runs the steps that
+        # read the clone there (CORE-12). Absent when this process polls none.
+        if clone_location.WORKER_TASK_QUEUE:
+            result["worker_task_queue"] = clone_location.WORKER_TASK_QUEUE
+        return result
         
     except Exception as e:
         activity.logger.error(f"Failed to clone repository {repo_name}: {str(e)}")
@@ -1523,7 +1534,8 @@ async def analyze_repository_structure_activity(repo_path: str) -> dict:
         Dictionary with structure analysis results
     """
     activity.logger.info(f"Analyzing repository structure: {repo_path}")
-    
+    require_clone(repo_path)
+
     try:
         # Import here to avoid workflow sandbox issues
         import sys
@@ -1790,7 +1802,8 @@ async def write_analysis_result_activity(temp_dir: str, repo_path: str, final_an
         Dictionary with write results
     """
     activity.logger.info("Writing final analysis to file")
-    
+    require_clone(repo_path)
+
     try:
         # Import here to avoid workflow sandbox issues
         import sys
@@ -1838,7 +1851,8 @@ async def read_dependencies_activity(repo_path: str) -> dict:
         Dictionary with formatted dependency content ready for prompt inclusion
     """
     activity.logger.info(f"Reading dependency files from: {repo_path}")
-    
+    require_clone(repo_path)
+
     try:
         import os
         import glob
