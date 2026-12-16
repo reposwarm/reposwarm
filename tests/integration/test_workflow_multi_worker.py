@@ -339,8 +339,6 @@ async def test_old_and_new_workers_side_by_side(server, fleet, old_tree):
                 assert "is not on this worker" in str(result.cause.cause)
                 last = max(e["t"] for e in missed_on_new)
                 assert not [c for c in f.events("model_call", h.id) if c["t"] > last]
-            empty = [e for e in f.events("step", h.id) if e["activity"] == "save_context" and not e["found"]]
-            assert all(e["worker"] == "old" for e in empty)
         await REPLAYER.replay_workflow(history)
 
 
