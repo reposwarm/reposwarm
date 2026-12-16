@@ -41,7 +41,8 @@ from activities.clone_location import REPO_MISSING  # noqa: E402
 from models.activities import CacheCheckInput, CacheCheckOutput  # noqa: E402
 from workflows.investigate_repos_workflow import InvestigateReposWorkflow  # noqa: E402
 from workflows.investigate_single_repo_workflow import (  # noqa: E402
-    CLEANUP_PATCH, COMMIT_CHECK_PATCH, COMMIT_PATCH, PIN_PATCH, RECLONE_PATCH, InvestigateSingleRepoWorkflow,
+    CLEANUP_PATCH, COMMIT_CHECK_PATCH, COMMIT_PATCH, OLD_HOLDER_PATCH, PIN_PATCH, RECLONE_PATCH,
+    InvestigateSingleRepoWorkflow,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -413,6 +414,7 @@ HISTORIES_WITH_MARKERS = {
     "single_repo_history_core12_open_during_upgrade.json": {RECLONE_PATCH, COMMIT_CHECK_PATCH},
     "single_repo_history_core12_no_commit.json": {PIN_PATCH, COMMIT_PATCH, CLEANUP_PATCH},
     "single_repo_history_core12_reclone_fails.json": {PIN_PATCH, RECLONE_PATCH, COMMIT_CHECK_PATCH, CLEANUP_PATCH},
+    "single_repo_history_core12_old_holder.json": {PIN_PATCH, OLD_HOLDER_PATCH},
 }
 
 
@@ -426,7 +428,7 @@ async def test_histories_recorded_on_this_change_replay(name):
 
 def test_every_patch_id_has_a_recorded_history():
     assert set().union(*HISTORIES_WITH_MARKERS.values()) == {
-        PIN_PATCH, RECLONE_PATCH, COMMIT_PATCH, CLEANUP_PATCH, COMMIT_CHECK_PATCH}
+        PIN_PATCH, RECLONE_PATCH, COMMIT_PATCH, CLEANUP_PATCH, COMMIT_CHECK_PATCH, OLD_HOLDER_PATCH}
 
 
 # --- paths that end the run: time-skipping server, one in-process worker ------
@@ -554,12 +556,21 @@ async def test_no_commit_fails_before_any_model_call(monkeypatch):
 
 
 async def test_no_clone_queue_poller_falls_back_to_the_shared_queue(monkeypatch):
-    """No worker polls the clone queue (all old): clone on the shared queue after the timeout."""
-    cause = await _ending_run([health, prompts, claude, clone_to(None), cache_no_commit], queues=(QUEUE,),
+    """Nobody takes the clone from the clone queue: clone on the shared queue; a new worker's clone is pinned."""
+    cause = await _ending_run([health, prompts, claude, clone_to("own"), cache_no_commit], queues=(QUEUE, "own"),
                               monkeypatch=monkeypatch)
 
     assert clone_count == [QUEUE]
-    assert cause.type == "CommitUnknown"
+    assert cause.type == "CommitUnknown" and cleanups == [("own", "/clone/demo")]
+
+
+async def test_clone_made_by_an_older_worker_stops_the_run(monkeypatch):
+    """Only an older worker took the fallback clone (no queue reported): stop, before any model call."""
+    cause = await _ending_run([health, prompts, claude, clone_to(None), cache_ok], queues=(QUEUE,),
+                              monkeypatch=monkeypatch)
+
+    assert cause.type == "CloneUnavailable" and "older worker" in cause.message
+    assert clone_count == [QUEUE] and model_calls == [] and cleanups == [(QUEUE, "/clone/demo")]
 
 
 def _activity_error(cause):
