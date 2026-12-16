@@ -223,8 +223,10 @@ async def test_every_step_sees_the_clone_with_several_workers(server, fleet, wor
         history = await h.fetch_history()
         assert PIN_PATCH in markers(history)
         await REPLAYER.replay_workflow(history)
-    # work was spread, and every clone was removed where it was made
-    assert len({f.events("clone", h.id)[0]["worker"] for h in handles}) > 1
+    # The model calls (shared queue) did spread to workers without the clone,
+    # so the pinning is what kept the clone steps on the holder. No clone left.
+    assert any(c["worker"] != f.events("clone", h.id)[0]["worker"]
+               for h in handles for c in f.events("model_call", h.id))
     assert all(clones_left(f, n) == [] for n in names)
 
 
