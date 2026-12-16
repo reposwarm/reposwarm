@@ -135,3 +135,70 @@ async def test_read_only_clone_root_fails_the_clone_and_leaves_nothing(source, r
         assert left(root) == []
     finally:
         os.chmod(root, 0o755)
+
+
+async def test_cancel_while_the_checkout_thread_runs_removes_the_clone_after_it(source, root, monkeypatch):
+    """Clone, checkout and HEAD read are one thread job: the removal waits for the checkout too."""
+    path, commit = source
+    real = ia._checkout_commit
+
+    def slow_checkout(repo_url, repo_path, c):
+        time.sleep(0.6)  # a slow fetch of the run's commit; git makes the dirs it writes to
+        os.makedirs(os.path.join(repo_path, ".git", "objects", "pack"), exist_ok=True)
+        open(os.path.join(repo_path, ".git", "objects", "pack", "fetched-late.pack"), "w").close()
+        real(repo_url, repo_path, c)
+    monkeypatch.setattr(ia, "_checkout_commit", slow_checkout)
+    env = ActivityEnvironment()
+
+    run = asyncio.ensure_future(env.run(ia.clone_repository_activity, path, "demo", commit))
+    await asyncio.sleep(0.3)  # the clone is done, the checkout runs
+    env.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    await asyncio.sleep(1)
+
+    assert left(root) == []
+
+
+async def test_a_second_cancel_while_waiting_for_the_thread_still_removes_the_clone(source, root, monkeypatch):
+    """A start-to-close timeout and then a worker shutdown cancel the activity twice."""
+    def slow_clone(self, url, target):
+        time.sleep(0.6)
+        os.makedirs(target)
+        return target
+    monkeypatch.setattr(git_manager.GitRepositoryManager, "clone_or_update", slow_clone)
+
+    task = asyncio.ensure_future(ia.clone_repository_activity(source[0], "demo"))
+    await asyncio.sleep(0.1)
+    task.cancel()
+    await asyncio.sleep(0.1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(1)
+
+    assert left(root) == []
+
+
+async def test_a_clone_thread_that_never_ends_does_not_hold_the_activity(source, root, monkeypatch):
+    """The wait for the thread is bounded; past it the activity ends and that dir is left (logged)."""
+    import threading
+    gate = threading.Event()
+
+    def hung_clone(self, url, target):
+        gate.wait(10)
+        return target
+    monkeypatch.setattr(git_manager.GitRepositoryManager, "clone_or_update", hung_clone)
+    monkeypatch.setattr(ia, "CLONE_THREAD_WAIT_SECONDS", 0.5)
+    env = ActivityEnvironment()
+
+    run = asyncio.ensure_future(env.run(ia.clone_repository_activity, source[0], "demo"))
+    await asyncio.sleep(0.1)
+    env.cancel()
+    started = time.monotonic()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(run, 5)
+        assert time.monotonic() - started < 3
+    finally:
+        gate.set()

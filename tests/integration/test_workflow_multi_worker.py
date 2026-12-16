@@ -415,6 +415,10 @@ HISTORIES_WITH_MARKERS = {
     "single_repo_history_core12_no_commit.json": {PIN_PATCH, COMMIT_PATCH, CLEANUP_PATCH},
     "single_repo_history_core12_reclone_fails.json": {PIN_PATCH, RECLONE_PATCH, COMMIT_CHECK_PATCH, CLEANUP_PATCH},
     "single_repo_history_core12_old_holder.json": {PIN_PATCH, OLD_HOLDER_PATCH},
+    # Recorded on #69's code (a231bdf): a step's result and the cancel in one workflow task. It
+    # arrives as that step's ActivityError there, so CORE-13's run-level CancelledError handler is
+    # not taken; replays on the old path.
+    "single_repo_history_core12_cancel_at_a_step_result.json": {PIN_PATCH, CLEANUP_PATCH},
     # CORE-13, recorded by the cancel tests at the end of this file (local paths and host name replaced).
     "single_repo_history_core13_cancel_during_clone.json": {PIN_PATCH, CLONE_CANCEL_PATCH},
     "single_repo_history_core13_cancel_during_reclone.json": {PIN_PATCH, RECLONE_PATCH, CLONE_CANCEL_PATCH},
@@ -430,17 +434,32 @@ async def test_histories_recorded_on_this_change_replay(name):
 
 
 def _patch_ids_in_code() -> set:
-    """Every id passed to workflow.patched in src/workflows (a *_PATCH name or a literal)."""
+    """Every id passed to patched / deprecate_patch in src/workflows/*.py.
+
+    Matches `workflow.patched(...)` and a bare `patched(...)` (from-import). The id
+    must be a string literal or a module-level constant of that module.
+    """
     import ast
     import importlib
+    names = ("patched", "deprecate_patch")
     ids = set()
     for path in sorted((ROOT / "src" / "workflows").glob("*.py")):
         module = importlib.import_module(f"workflows.{path.stem}")
         for node in ast.walk(ast.parse(path.read_text())):
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                    and node.func.attr in ("patched", "deprecate_patch")):
-                arg = node.args[0]
-                ids.add(arg.value if isinstance(arg, ast.Constant) else getattr(module, arg.id))
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if not ((isinstance(func, ast.Attribute) and func.attr in names)
+                    or (isinstance(func, ast.Name) and func.id in names)):
+                continue
+            arg = node.args[0] if node.args else None
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                ids.add(arg.value)
+            elif isinstance(arg, ast.Name) and isinstance(getattr(module, arg.id, None), str):
+                ids.add(getattr(module, arg.id))
+            else:
+                pytest.fail(f"{path.name}:{node.lineno}: a patch id must be a string literal or a module-level "
+                            f"constant, so this test can check it has a recorded history: {ast.unparse(node)}")
     return ids
 
 
@@ -695,7 +714,8 @@ def clone_waits(release: asyncio.Event, started: asyncio.Event, paths=("/clone/d
     return clone
 
 
-async def _cancelled_during_clone(monkeypatch, *, paths=("/clone/demo",), extra=(), stop_workflow_worker=False):
+async def _cancelled_during_clone(monkeypatch, *, paths=("/clone/demo",), extra=(), stop_workflow_worker=False,
+                                  clone=None, release=None, started=None):
     """Cancel the run while its last clone runs; the clone then finishes. Returns the history.
 
     stop_workflow_worker: the workflow worker is stopped first, so the clone's result
@@ -703,10 +723,11 @@ async def _cancelled_during_clone(monkeypatch, *, paths=("/clone/demo",), extra=
     """
     import workflows.investigate_single_repo_workflow as wf
     monkeypatch.setattr(wf, "PINNED_START_TIMEOUT", timedelta(seconds=2))
-    release, started = asyncio.Event(), asyncio.Event()
+    release, started = release or asyncio.Event(), started or asyncio.Event()
     clone_count.clear()
     cleanups.clear()
-    acts = [health, prompts, claude, clone_waits(release, started, paths), cache_ok, cleanup, *extra]
+    model_calls.clear()
+    acts = [health, prompts, claude, clone or clone_waits(release, started, paths), cache_ok, cleanup, *extra]
     async with await WorkflowEnvironment.start_time_skipping(data_converter=pydantic_data_converter) as env:
         def worker(q):
             return Worker(env.client, task_queue=q, activities=acts,
@@ -767,3 +788,46 @@ async def test_cancel_during_a_reclone_removes_both_clones(monkeypatch):
     assert clone_count == [f"{QUEUE}-clone"] * 2
     assert sorted(cleanups) == [("own", "/clone/first"), ("own", "/clone/second")]
     assert {RECLONE_PATCH, CLONE_CANCEL_PATCH} <= markers(history)
+
+
+def clone_fails_after_release(release: asyncio.Event, started: asyncio.Event, *, retryable=False):
+    """Clone-queue clones wait for release (the cancel), then fail. A shared-queue clone would succeed."""
+    @activity.defn(name="clone_repository_activity")
+    async def clone(repo_url: str, repo_name: str, commit: str = None) -> dict:
+        clone_count.append(activity.info().task_queue)
+        if activity.info().task_queue == QUEUE:
+            return {"repo_path": "/clone/fallback", "temp_dir": "/clone/fallback", "status": "success",
+                    "worker_task_queue": "own", "head": RUN_COMMIT}
+        started.set()
+        await release.wait()
+        raise ApplicationError("clone failed after the cancel", non_retryable=not retryable)
+    return clone
+
+
+async def _clone_fails_after_cancel(monkeypatch, **kw):
+    release, started = asyncio.Event(), asyncio.Event()
+    await _cancelled_during_clone(monkeypatch, clone=clone_fails_after_release(release, started, **kw),
+                                  release=release, started=started)
+
+
+async def test_clone_that_fails_after_the_cancel_ends_the_run_cancelled(monkeypatch):
+    await _clone_fails_after_cancel(monkeypatch)  # asserts CANCELED
+
+    assert clone_count == [f"{QUEUE}-clone"]  # one clone, no second one
+    assert cleanups == [] and model_calls == []  # the activity removed its own dir
+
+
+async def test_failed_clone_after_the_cancel_does_not_fall_back_to_the_shared_queue(monkeypatch):
+    """A clone on the shared queue would succeed here; the cancelled run must not take it."""
+    await _clone_fails_after_cancel(monkeypatch)
+
+    assert QUEUE not in clone_count and len(clone_count) == 1
+    assert cleanups == [] and model_calls == []
+
+
+async def test_every_attempt_failing_after_the_cancel_ends_the_run_cancelled(monkeypatch):
+    """Retryable failures: all 3 attempts (10 s and 20 s backoff), then CANCELED."""
+    await _clone_fails_after_cancel(monkeypatch, retryable=True)
+
+    assert clone_count == [f"{QUEUE}-clone"] * 3
+    assert cleanups == [] and model_calls == []

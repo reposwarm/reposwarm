@@ -1299,24 +1299,21 @@ async def clone_repository_activity(repo_url: str, repo_name: str, commit: Optio
     # A worker thread: a clone can take minutes, and this process must keep
     # taking the steps of its own queue meanwhile (they wait at most 30 s).
     repo_dir = _new_clone_dir(repo_url)
-    clone = asyncio.ensure_future(asyncio.to_thread(_clone_repository_sync, repo_url, repo_name, repo_dir))
+    job = asyncio.ensure_future(asyncio.to_thread(_clone_at_commit, repo_url, repo_name, repo_dir, commit))
     try:
         # Shielded: when this activity is cancelled (timeout, worker shutdown) the
         # thread goes on and may still write repo_dir, so wait for it before removing.
-        result = await asyncio.shield(clone)
-        if commit:
-            await asyncio.to_thread(_checkout_commit, repo_url, result["repo_path"], commit)
-        # The commit the clone is at: the workflow checks a re-clone against the run's commit.
-        head = await asyncio.to_thread(subprocess.run, ["git", "-C", result["repo_path"], "rev-parse", "HEAD"],
-                                       capture_output=True, text=True)
+        result = await asyncio.shield(job)
     except BaseException:
         # A failed or cancelled clone leaves no dir of this run behind (CORE-13).
-        if not clone.done():
-            await asyncio.wait([clone])
-        await asyncio.to_thread(shutil.rmtree, repo_dir, True)
+        if await _wait_through_cancels(job, CLONE_THREAD_WAIT_SECONDS):
+            await _wait_through_cancels(asyncio.ensure_future(asyncio.to_thread(shutil.rmtree, repo_dir, True)), None)
+        else:
+            # shortcut: a git command that hangs past the bound keeps its thread and its dir;
+            # git clone has no timeout of its own here. Upgrade by running git clone with one.
+            activity.logger.warning(f"The clone thread for {repo_dir} did not end within "
+                                    f"{CLONE_THREAD_WAIT_SECONDS} s of the failure or cancel; its dir is left")
         raise
-    if head.returncode == 0:
-        result["head"] = head.stdout.strip()
     if commit and result.get("head") != commit:
         # The workflow stops this run CloneWrongCommit and never uses this clone: remove it here.
         await asyncio.to_thread(shutil.rmtree, repo_dir, True)
@@ -1324,6 +1321,43 @@ async def clone_repository_activity(repo_url: str, repo_name: str, commit: Optio
     # read the clone there (CORE-12). Absent when this process polls none.
     if clone_location.WORKER_TASK_QUEUE:
         result["worker_task_queue"] = clone_location.WORKER_TASK_QUEUE
+    return result
+
+
+# After a failure or cancel, the most the activity waits for its clone thread
+# (git clone has no timeout) before it gives up and leaves the dir.
+CLONE_THREAD_WAIT_SECONDS = 60
+GIT_FETCH_TIMEOUT_SECONDS = 300  # fetch of the run's commit; below the clone's 10 min start-to-close
+GIT_LOCAL_TIMEOUT_SECONDS = 60   # checkout, rev-parse
+
+
+async def _wait_through_cancels(job: "asyncio.Future", bound: Optional[float]) -> bool:
+    """Wait for job, also through further cancels of this task. False if bound (s) passed first."""
+    loop = asyncio.get_running_loop()
+    deadline = None if bound is None else loop.time() + bound
+    while not job.done():
+        remaining = None if deadline is None else deadline - loop.time()
+        if remaining is not None and remaining <= 0:
+            return False
+        try:
+            await asyncio.wait([job], timeout=remaining)
+        except asyncio.CancelledError:
+            continue  # a second cancel (timeout then shutdown): keep waiting, the caller re-raises
+    if not job.cancelled():
+        job.exception()  # retrieved: the caller raises its own error
+    return True
+
+
+def _clone_at_commit(repo_url: str, repo_name: str, repo_dir: str, commit: Optional[str]) -> dict:
+    """Clone, check out commit (when given) and read HEAD: one thread job, so a cancel waits for all of it."""
+    result = _clone_repository_sync(repo_url, repo_name, repo_dir)
+    if commit:
+        _checkout_commit(repo_url, result["repo_path"], commit)
+    # The commit the clone is at: the workflow checks a re-clone against the run's commit.
+    head = subprocess.run(["git", "-C", result["repo_path"], "rev-parse", "HEAD"],
+                          capture_output=True, text=True, timeout=GIT_LOCAL_TIMEOUT_SECONDS)
+    if head.returncode == 0:
+        result["head"] = head.stdout.strip()
     return result
 
 
@@ -1347,12 +1381,12 @@ def _checkout_commit(repo_url: str, repo_path: str, commit: str) -> None:
     if not re.fullmatch(r"[0-9a-f]{7,64}", commit):
         raise _non_retryable(f"Not a commit id: {commit!r}")
     checkout = ["git", "-C", repo_path, "checkout", "-q", "--detach", commit]
-    if subprocess.run(checkout, capture_output=True).returncode == 0:
+    if subprocess.run(checkout, capture_output=True, timeout=GIT_LOCAL_TIMEOUT_SECONDS).returncode == 0:
         return
     env = {**os.environ, **(GitRepositoryManager(logging.getLogger(__name__))._git_auth_env(repo_url) or {})}
     subprocess.run(["git", "-C", repo_path, "fetch", "-q", "--depth", "1", "origin", commit],
-                   capture_output=True, env=env)
-    if subprocess.run(checkout, capture_output=True).returncode != 0:
+                   capture_output=True, env=env, timeout=GIT_FETCH_TIMEOUT_SECONDS)
+    if subprocess.run(checkout, capture_output=True, timeout=GIT_LOCAL_TIMEOUT_SECONDS).returncode != 0:
         from temporalio.exceptions import ApplicationError
         raise ApplicationError(f"Commit {commit} of {repo_name_for_log(repo_url)} is no longer in the repository; "
                                "the run cannot read the same files again", type=COMMIT_GONE, non_retryable=True)
