@@ -451,3 +451,78 @@ def test_site_git_stderr_is_scrubbed_before_its_cut():
     assert err[-GIT_STDERR_KEEP_CHARS:].startswith(PW)  # the kept tail starts inside the userinfo
     assert PW not in _safe_stderr(err, {})
     assert PW not in _safe_stderr(err.encode(), {}).decode()
+
+
+@pytest.mark.parametrize("password", [f"{PW} zz", f"{PW}'zz", f'{PW}"zz'])
+@pytest.mark.parametrize("cut_in", range(len("https://user:") + 1))
+def test_git_stderr_cut_inside_the_scheme_or_user_keeps_no_password(password, cut_in):
+    # The kept tail starts cut_in chars into `https://user:`: cut first and scrub after, and the
+    # password (a space or quote stops the bare rule) is kept.
+    from utils.git_process import GIT_STDERR_KEEP_CHARS, _safe_stderr
+    url = f"https://user:{password}@git.example.test/o/r.git\n"
+    filler = "y" * (GIT_STDERR_KEEP_CHARS - (len(url) - cut_in))
+    err = "fatal: could not read " + url + filler
+    assert err[-GIT_STDERR_KEEP_CHARS:].startswith(url[cut_in:])
+    assert PW not in _safe_stderr(err, {})
+
+
+@pytest.mark.parametrize("before", ["", "x@y "])
+def test_git_stderr_cut_inside_a_long_password_keeps_none_of_it(before):
+    # The userinfo is longer than what is kept, so the tail has neither its `://` nor its start;
+    # a space stops the bare rule, and an `@` inside the password must not end the mask.
+    from utils.git_process import GIT_STDERR_KEEP_CHARS, _safe_stderr
+    url = f"https://user:{'k' * 5000}{before}{PW} zz@git.example.test/o/r.git\n"
+    tail = url[url.index(PW) - 10:] + "y" * 50
+    err = "fatal: could not read " + url + "y" * 50
+    assert err[-len(tail):] == tail
+    out = _safe_stderr(err, {})
+    assert PW not in out and len(out) < GIT_STDERR_KEEP_CHARS + 100
+
+
+def test_git_stderr_env_secret_cut_in_half_leaves_no_part():
+    from utils.git_process import GIT_STDERR_KEEP_CHARS, _safe_stderr
+    secret = "QZXJenvSECRET77"
+    filler = "y" * (GIT_STDERR_KEEP_CHARS - 7)
+    err = "z" * 50_000 + secret + filler                    # the 4000-char cut lands inside the secret
+    assert err[-GIT_STDERR_KEEP_CHARS:].startswith(secret[-7:])
+    out = _safe_stderr(err, {"GITHUB_TOKEN": secret})
+    assert all(secret[k:k + 4] not in out for k in range(len(secret) - 3))
+
+
+@pytest.mark.parametrize("family", ["\n", "://\n", "://a@\n", "://", "a", "Receiving objects:  12% (1/9)\r"])
+def test_git_stderr_time_on_30_mb(family):
+    from utils.git_process import _safe_stderr
+    err = family * (30_000_000 // len(family))
+    started = time.perf_counter()
+    _safe_stderr(err, {"GITHUB_TOKEN": "QZXJWVKYtoken1"})
+    took = time.perf_counter() - started
+    print(f"{family!r}: {len(err)} chars of stderr in {took:.3f} s")
+    assert took < 0.5
+
+
+_FILTER_SHAPES = {
+    "too few args": f"log.warning('clone %s of %s failed', '{URL}')",
+    "%d with a string": f"log.warning('%d tries for {URL}', 'x')",
+    "__str__ raises": "log.warning(Bad())",
+    "__str__ raises in an arg": f"log.warning('%s and %s', '{URL}', Bad())",
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_FILTER_SHAPES))
+def test_filter_never_raises_into_the_caller(shape):
+    # The worker's real handler setup: a child process that imports investigate_worker.
+    src = os.path.join(os.path.dirname(__file__), '..', '..', 'src')
+    code = ("import logging, investigate_worker\n"
+            "class Bad:\n    def __str__(self): raise ValueError('cannot show " + URL + "')\n"
+            "log = logging.getLogger('shape-test')\n"
+            + _FILTER_SHAPES[shape] + "\nprint('CALLER-GOES-ON', flush=True)\n")
+    out = subprocess.run([sys.executable, "-c", code], cwd=src, capture_output=True, text=True, timeout=120,
+                         env={**os.environ, "PYTHONPATH": src})
+    text = out.stdout + out.stderr
+    assert out.returncode == 0 and "CALLER-GOES-ON" in out.stdout, text[-2000:]
+    assert "Logging error" not in text
+    assert PW not in text
+    line = [ln for ln in out.stdout.splitlines() if "shape-test" in ln]
+    assert line, out.stdout[-2000:]                              # the record is kept
+    if URL in _FILTER_SHAPES[shape]:
+        assert "https://***@git.example.test" in line[0]

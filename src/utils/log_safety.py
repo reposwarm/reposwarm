@@ -47,18 +47,59 @@ def without_userinfo(text: object, limit: int | None = None) -> str:
     return s if limit is None else s[:limit]
 
 
+def tail_without_userinfo(text: str, keep: int) -> str:
+    """The last keep chars of text after without_userinfo, in time bounded by keep (not by
+    len(text)): only those chars are read.
+
+    The cut may land inside a userinfo whose `://` is cut away, so the first (partial) line of
+    the tail is masked up to its last `@` before the rule runs: no head of a password is kept.
+    That over-masks the cut line when it is a plain line with an `@`.
+    """
+    if len(text) <= keep:
+        return without_userinfo(text)
+    tail = text[-keep:]
+    end = tail.find("\n")
+    first, rest = (tail, "") if end < 0 else (tail[:end], tail[end:])
+    at = first.rfind("@")
+    if at >= 0:
+        first = "***" + first[at:]
+    return without_userinfo(first + rest)[-keep:]
+
+
+def _plain(value: object) -> str:
+    try:
+        return str(value)
+    except Exception:
+        return f"<{type(value).__name__} that cannot be shown>"
+
+
 class UserinfoFilter(logging.Filter):
     """Backstop on a log handler: the whole formatted record, traceback included, goes
     through without_userinfo, for values that are not URLs by design but can hold one
     (a repo name typed as a URL, a workflow id built from it, a library's traceback)."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        record.msg = without_userinfo(record.getMessage())
+        # Never raises into the logging caller (in workflow code that would fail the task): a
+        # record that does not format (wrong %-args, a __str__ that raises) is logged as its
+        # msg and each arg read on its own, through the same rule.
+        try:
+            message = record.getMessage()
+        except Exception:
+            args = record.args if isinstance(record.args, tuple) else (record.args,)
+            message = " ".join([_plain(record.msg), "[log args did not format:"]
+                               + [_plain(arg) for arg in args if arg is not None]) + "]"
+        record.msg = without_userinfo(message)
         record.args = None
-        if record.exc_info and not record.exc_text:
-            record.exc_text = logging.Formatter().formatException(record.exc_info)
-        if record.exc_text:
-            record.exc_text = without_userinfo(record.exc_text)
-        if record.stack_info:
-            record.stack_info = without_userinfo(record.stack_info)
+        try:
+            if record.exc_info and not record.exc_text:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            if record.exc_text:
+                record.exc_text = without_userinfo(record.exc_text)
+        except Exception:
+            record.exc_info, record.exc_text = None, "[traceback could not be shown]"
+        try:
+            if record.stack_info:
+                record.stack_info = without_userinfo(record.stack_info)
+        except Exception:
+            record.stack_info = None
         return True

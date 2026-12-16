@@ -158,11 +158,12 @@ def _safe_stderr(err, env: dict):
 
     The env secrets are masked before the cut, so a cut never leaves part of one; longest first,
     so a secret inside another hides none of it; and each also without surrounding whitespace (a
-    value read from a file may end in a newline). The userinfo rule runs on the whole text before
-    the cut, so a cut never leaves the head of a password. The result, with its cut line, is at most
+    value read from a file may end in a newline). The userinfo rule (log_safety.tail_without_userinfo)
+    reads only the kept tail and masks its cut first line up to its last `@`, so a cut never
+    leaves the head of a password and long stderr costs no more than short. The result, with its cut line, is at most
     GIT_STDERR_KEEP_CHARS plus that line.
     """
-    from utils.log_safety import without_userinfo
+    from utils.log_safety import tail_without_userinfo
     if not err:
         return err
     raw = isinstance(err, bytes)
@@ -179,7 +180,7 @@ def _safe_stderr(err, env: dict):
         return t
     text = mask(text)
     total = len(text)
-    text = without_userinfo(text)[-GIT_STDERR_KEEP_CHARS:]
+    text = tail_without_userinfo(text, GIT_STDERR_KEEP_CHARS)
     if total > GIT_STDERR_KEEP_CHARS:
         # Masked again: a secret may match the cut line's own words or count.
         text = mask(f"[{total - GIT_STDERR_KEEP_CHARS} earlier characters cut]\n") + text
