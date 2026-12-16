@@ -126,6 +126,30 @@ async def test_a_bad_registered_url_costs_only_that_repo(table, url):
     assert _children(events) == ["investigate-single-repo-good"]
 
 
+PW = "hunter2-FAKE-pw"  # fake
+
+
+async def test_upper_or_mixed_case_scheme_with_a_password_never_reaches_a_log_line_or_result(table, caplog):
+    """The request model accepts only lower-case http(s); before R2-MF1 such a row passed the rule,
+    failed the model in the workflow, and the model text (with the URL) went to the ERROR log and
+    to the repo's result."""
+    import logging
+    caplog.set_level(logging.DEBUG)
+    table([{"repository_name": "a-upper", "analysis_timestamp": 0, "url": f"HTTPS://u:{PW}@github.com/o/r"},
+           {"repository_name": "b-mixed", "analysis_timestamp": 0, "url": f"Http://u:{PW}@github.com/o/r"},
+           {"repository_name": "c-mixed", "analysis_timestamp": 0, "url": f"hTTp://{PW}@github.com/o/r"},
+           _row("good")])
+
+    status, events = await _first_cycle(want=1)  # the refused rows sort first
+
+    assert status == WorkflowExecutionStatus.RUNNING
+    assert _children(events) == ["investigate-single-repo-good"]
+    assert not [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO and PW in r.getMessage()]
+    assert all(PW.encode() not in e.SerializeToString() for e in events)  # activity results, child inputs
+    left_out = [r.getMessage() for r in caplog.records if "Left out of the daily list" in r.getMessage()]
+    assert len(left_out) == 3 and all("(url is not http(s))" in m for m in left_out)
+
+
 @pytest.mark.parametrize("source", [None, "bogus"])
 async def test_table_error_or_bad_source_starts_nothing_and_keeps_the_daily_workflow(monkeypatch, source):
     monkeypatch.setenv("PROMPT_CONTEXT_STORAGE", "dynamodb")

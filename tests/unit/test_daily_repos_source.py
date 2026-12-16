@@ -80,7 +80,17 @@ def no_secret(caplog, *results):
 @pytest.mark.parametrize("name, info, reason", [
     ("ok", {"url": "https://github.com/o/ok"}, None),
     ("ok-http", {"url": "http://git.local/o/ok"}, None),
-    ("ok-upper", {"url": "HTTPS://github.com/o/ok"}, None),
+    # the request model checks the scheme case-sensitively, so the rule does too (R2-MF1)
+    ("upper", {"url": "HTTPS://github.com/o/ok"}, "url is not http(s)"),
+    ("mixed", {"url": "Http://github.com/o/ok"}, "url is not http(s)"),
+    ("mixed2", {"url": "hTTps://github.com/o/ok"}, "url is not http(s)"),
+    ("zwsp\u200b", {"url": "https://github.com/o/r"}, "unsafe name"),
+    ("bidi\u202eexe.r", {"url": "https://github.com/o/r"}, "unsafe name"),
+    ("\ufeffbom", {"url": "https://github.com/o/r"}, "unsafe name"),
+    ("nb\u00a0sp", {"url": "https://github.com/o/r"}, "unsafe name"),
+    ("ideo\u3000sp", {"url": "https://github.com/o/r"}, "unsafe name"),
+    ("ok space", {"url": "https://github.com/o/r"}, None),
+    ("ok-émoji-漢", {"url": "https://github.com/o/r"}, None),
     ("github.com/o/r", {"url": "https://github.com/o/r"}, None),
     ("", {"url": "https://github.com/o/r"}, "no name"),
     ("   ", {"url": "https://github.com/o/r"}, "no name"),
@@ -108,6 +118,35 @@ def no_secret(caplog, *results):
 ])
 def test_daily_refusal(name, info, reason):
     assert ia._daily_refusal(name, info) == reason
+
+
+@pytest.mark.parametrize("url", [f"HTTPS://u:{PW}@github.com/o/r", f"Http://u:{PW}@github.com/o/r",
+                                 f"hTTp://{PW}@github.com/o/r", f"HTTP://u:{PW}@h/r"])
+def test_upper_case_scheme_with_a_password_is_left_out_by_name(url, caplog):
+    caplog.set_level(logging.DEBUG)
+    kept = ia._daily_repos([("svc", {"url": url})])
+    assert kept == {}
+    assert "Left out of the daily list: 'svc' (url is not http(s))" in caplog.text
+    assert PW not in caplog.text
+
+
+def test_any_request_model_failure_is_a_refusal_by_name(monkeypatch, caplog):
+    import models
+
+    class Strict(models.InvestigateSingleRepoRequest):
+        def __init__(self, **kw):
+            raise ValueError(f"model text quoting {kw['repo_url']}")
+
+    monkeypatch.setattr(models, "InvestigateSingleRepoRequest", Strict)
+    caplog.set_level(logging.DEBUG)
+    url = f"https://u:{PW}@github.com/o/r"
+    assert ia._daily_refusal("svc", {"url": url}) == "not a valid run request"
+    assert ia._daily_repos([("svc", {"url": url})]) == {}
+    assert PW not in caplog.text
+
+
+def test_a_bad_type_is_refused_by_the_model():
+    assert ia._daily_refusal("svc", {"url": "https://github.com/o/r", "type": ["x"]}) == "not a valid run request"
 
 
 @pytest.mark.parametrize("enabled", [False, "false", "FALSE", " false ", "\tFalse\n", 0, Decimal(0), 0.0, None, "", "  "])
@@ -203,6 +242,25 @@ async def test_http_url_with_userinfo_is_kept_but_never_logged(table, caplog):
 
     assert data["repositories"]["priv"]["url"] == f"https://u:{PW}@git.local/o/priv"
     assert PW not in caplog.text
+
+
+async def test_read_works_while_the_default_pool_is_saturated(table):
+    """Model calls and clones fill the default pool; the repo read has a thread of its own."""
+    import concurrent.futures
+    import threading
+    table(ROWS)
+    loop = asyncio.get_running_loop()
+    busy = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    release = threading.Event()
+    loop.set_default_executor(busy)
+    try:
+        hogs = [loop.run_in_executor(None, release.wait) for _ in range(2)]
+        data = await asyncio.wait_for(ia.read_repos_config(), 5)
+        assert set(data["repositories"]) == {"mine", "no-enabled-field", "one"}
+    finally:
+        release.set()
+        await asyncio.gather(*hogs)
+        busy.shutdown(wait=True)
 
 
 async def test_empty_registered_list_runs_nothing(table):

@@ -4,6 +4,7 @@ import stat
 import sys
 import json
 import asyncio
+import concurrent.futures
 import shutil
 import subprocess
 from typing import Optional
@@ -534,21 +535,28 @@ def _repos_source() -> Optional[str]:
 # The table read must end well inside read_repos_config's 30 s start-to-close timeout: a
 # timeout there fails the activity 3 times, and the workflow then ends FAILED for good.
 REPOS_READ_BUDGET_SECONDS = 20
+_REPOS_READ_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="repos-read")
 _URL_PREFIXES = ("http://", "https://")
 
 
 def _unsafe_text(text: str) -> bool:
-    """Control characters (C0, DEL, C1) or Unicode line/paragraph separators."""
-    return any(ord(c) < 32 or 127 <= ord(c) < 160 or c in "\u2028\u2029" for c in text)
+    """Control (Cc) or format (Cf: zero-width, bidi overrides, BOM) characters, line/paragraph
+    separators, or any space but U+0020 (NBSP and the other Zs)."""
+    import unicodedata
+    return any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") or (unicodedata.category(c) == "Zs" and c != " ")
+               for c in text)
 
 
 def _daily_refusal(name, info) -> Optional[str]:
     """The one rule for a repo the daily run may start; None = may start, else why not.
 
-    Name: a non-empty string with no control characters, line breaks or '@' (a name may be
-    URL-shaped, and names are logged). URL: a string starting http:// or https:// with no
-    whitespace or control characters. Enabled: unless `enabled` is false-like (false,
-    "false" in any case or spacing, 0, null, ""); missing = enabled, as reposwarm-api shows it.
+    Name: a non-empty string with no control or format characters, no line breaks, no space
+    but U+0020 and no '@' (a name may be URL-shaped, and names are logged). URL: a string
+    starting http:// or https:// (lower case) with no whitespace or control characters.
+    Enabled: unless `enabled` is false-like (false, "false" in any case or spacing, 0, null,
+    ""); missing = enabled, as reposwarm-api shows it. Last, the entry must build the very
+    InvestigateSingleRepoRequest the workflow builds from it: a model refusal would be logged
+    by the workflow with the model's text, which quotes the URL (and any password in it).
     """
     if not isinstance(name, str) or not name.strip():
         return "no name"
@@ -557,12 +565,17 @@ def _daily_refusal(name, info) -> Optional[str]:
     if not isinstance(info, dict):
         return "not an object"
     url = info.get("url")
-    if not isinstance(url, str) or not url.lower().startswith(_URL_PREFIXES):
+    if not isinstance(url, str) or not url.startswith(_URL_PREFIXES):
         return "url is not http(s)"
     if _unsafe_text(url) or any(c.isspace() for c in url):
         return "unsafe url"
     if _false_like(info.get("enabled", True)):
         return "not enabled"
+    try:
+        from models import InvestigateSingleRepoRequest
+        InvestigateSingleRepoRequest(repo_name=name, repo_url=url, repo_type=info.get("type", "generic"))
+    except Exception:  # the model's text is not used: it quotes the value
+        return "not a valid run request"
     return None
 
 
@@ -600,10 +613,13 @@ async def _read_registered_rows() -> list:
     import time
     from utils.dynamodb_client import get_dynamodb_client
     deadline = time.monotonic() + REPOS_READ_BUDGET_SECONDS
-    # A thread: the scan blocks, and this worker's event loop must keep running other steps.
+    # A thread of its own: the scan blocks, the event loop must keep running other steps, and the
+    # default pool may be full of model calls and clones, which would starve the read.
     # shortcut: on overrun the thread is not stopped; it ends after its current page (or
-    # SSM/client set-up) returns, at the next deadline check. Upgrade: a boto3 read timeout.
-    job = asyncio.ensure_future(asyncio.to_thread(lambda: get_dynamodb_client().list_registered_repos(deadline)))
+    # SSM/client set-up) returns, at the next deadline check, and until then a next read waits
+    # for it (cycles are hours apart). Upgrade: a boto3 read timeout.
+    job = asyncio.get_running_loop().run_in_executor(
+        _REPOS_READ_EXECUTOR, lambda: get_dynamodb_client().list_registered_repos(deadline))
     job.add_done_callback(lambda j: j.cancelled() or j.exception())  # a late error is not "never retrieved"
     return await asyncio.wait_for(asyncio.shield(job), REPOS_READ_BUDGET_SECONDS)
 
