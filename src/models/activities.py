@@ -8,6 +8,8 @@ in the investigation system, providing type safety and validation.
 from typing import Optional, Dict, Any, List
 from pydantic import BaseModel, Field, validator, HttpUrl
 
+from .investigation import blank_branch_to_none
+
 
 class CacheCheckInput(BaseModel):
     """Input parameters for check_if_repo_needs_investigation activity."""
@@ -45,7 +47,7 @@ class SaveMetadataInput(BaseModel):
     repo_name: str = Field(..., description="Name of the repository")
     repo_url: str = Field(..., description="URL of the repository")
     latest_commit: str = Field(..., description="SHA of the commit that was investigated")
-    branch_name: str = Field(..., description="Name of the branch that was investigated")
+    branch_name: Optional[str] = Field(None, description="Branch that was investigated; None = default branch")
     analysis_summary: Optional[Dict[str, Any]] = Field(None, description="Summary of the analysis results")
     prompt_versions: Optional[Dict[str, str]] = Field(None, description="Mapping of prompt names to versions")
     ttl_days: int = Field(default=90, ge=1, le=365, description="Time-to-live in days")
@@ -69,10 +71,8 @@ class SaveMetadataInput(BaseModel):
     
     @validator('branch_name')
     def validate_branch(cls, v):
-        """Ensure branch name is not empty."""
-        if not v or not v.strip():
-            raise ValueError("Branch name must not be empty")
-        return v.strip()
+        """A missing, empty or blank branch means the default branch (None)."""
+        return blank_branch_to_none(v)
 
 
 class SaveMetadataOutput(BaseModel):

@@ -1184,7 +1184,8 @@ async def analyze_with_claude_context(input_params: AnalyzeWithClaudeInput) -> A
         use_bedrock = os.getenv('CLAUDE_PROVIDER') == 'bedrock' or os.getenv('CLAUDE_CODE_USE_BEDROCK') == '1'
         api_key = os.getenv('ANTHROPIC_API_KEY', '')
         if not api_key and not use_bedrock:
-            raise Exception("Claude API key not configured. Set ANTHROPIC_API_KEY or CLAUDE_PROVIDER=bedrock.")
+            # Missing config: a retry reads the same environment, so fail the step now.
+            raise _non_retryable("Claude API key not configured. Set ANTHROPIC_API_KEY or CLAUDE_PROVIDER=bedrock.")
             
         claude_analyzer = ClaudeAnalyzer(api_key, logger)
         
@@ -1261,6 +1262,8 @@ async def analyze_with_claude_context(input_params: AnalyzeWithClaudeInput) -> A
         
     except Exception as e:
         activity.logger.error(f"Claude analysis failed: {str(e)}")
+        if getattr(e, "non_retryable", False):
+            raise
         if _is_non_retryable_analysis_error(e):
             # The same request would fail the same way: fail the step, do not retry.
             raise _non_retryable(f"Failed to analyze with Claude: {str(e)}") from e

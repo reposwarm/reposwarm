@@ -52,6 +52,19 @@ from models import (
 logger = logging.getLogger(__name__)
 
 
+def _step_failed(message: str, error_type: str, *, permanent: bool = False) -> ApplicationError:
+    """An error that fails the workflow, not just the workflow task.
+
+    A plain Exception raised in workflow code fails only the workflow task,
+    and Temporal retries that task forever: replay hits the same recorded
+    activity result each time, so the run sits in RUNNING. ApplicationError
+    ends the run with this message. permanent=True also stops the child
+    workflow retry policy (the input can never pass); otherwise that policy
+    still gets its bounded retries, for errors that can pass on a fresh run.
+    """
+    return ApplicationError(message, type=error_type, non_retryable=permanent)
+
+
 # Bad input fails the workflow once. Without this, the pydantic
 # ValidationError raised while decoding the input (or building a model in
 # run) fails only the workflow task, which Temporal retries without end.
@@ -111,7 +124,7 @@ class InvestigateSingleRepoWorkflow:
         if health_check_result.get("status") != "healthy":
             error_msg = f"DynamoDB health check failed: {health_check_result.get('message', 'Unknown error')}"
             logger.error(error_msg)
-            raise Exception(error_msg)
+            raise _step_failed(error_msg, "HealthCheckFailed")
         
         logger.info(f"DynamoDB health check passed: {health_check_result.get('message')}")
 
@@ -330,7 +343,7 @@ class InvestigateSingleRepoWorkflow:
             if prompt_result["status"] == "not_found":
                 if is_required:
                     logger.error(f"Required prompt file not found: {file_name}")
-                    raise Exception(f"Required prompt file not found: {file_name}")
+                    raise _step_failed(f"Required prompt file not found: {file_name}", "MissingPrompt", permanent=True)
                 else:
                     logger.warning(f"Optional prompt file not found, skipping: {file_name}")
                     continue
@@ -383,7 +396,7 @@ class InvestigateSingleRepoWorkflow:
             )
             
             if save_result["status"] != "success":
-                raise Exception(f"Failed to save prompt context for step {step_name}")
+                raise _step_failed(f"Failed to save prompt context for step {step_name}", "PromptContextSaveFailed")
             
             # Get updated context with data reference key
             updated_context = save_result["context"]
@@ -413,7 +426,7 @@ class InvestigateSingleRepoWorkflow:
             )
             
             if claude_result.status != "success":
-                raise Exception(f"Claude analysis failed for step {step_name}")
+                raise _step_failed(f"Claude analysis failed for step {step_name}", "AnalysisFailed")
             
             # Log if result was from cache
             if claude_result.cached:
@@ -464,7 +477,7 @@ class InvestigateSingleRepoWorkflow:
         )
         
         if retrieve_result["status"] != "success":
-            raise Exception("Failed to retrieve analysis results from DynamoDB")
+            raise _step_failed("Failed to retrieve analysis results from DynamoDB", "RetrieveResultsFailed")
         
         results_map = retrieve_result["results"]
         
@@ -812,7 +825,7 @@ class InvestigateSingleRepoWorkflow:
             if hub_result.status == "failed":
                 error_msg = f"Architecture hub save failed: {hub_result.message}"
                 logger.error(error_msg)
-                raise Exception(error_msg)
+                raise _step_failed(error_msg, "HubSaveFailed")
             elif hub_result.status == "skipped":
                 logger.info(f"Architecture hub save skipped for {repo_name}: {hub_result.message}")
         else:

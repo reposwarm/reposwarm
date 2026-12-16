@@ -229,7 +229,7 @@ Each analysis section sends the model the repository's file tree **and the text 
 - **Text:** UTF-8; a file that is not valid UTF-8 is read as Latin-1.
 - **Safety:** file text is fenced and labelled as untrusted data; nothing in it is run. Control characters in names are shown as `?` in the tree.
 
-**Cost.** A run has 17 sections (more for typed repos). Measured extra input tokens per run: a tiny library about 33k; a larger repo that fills the budget about 125k-150k (at most about 9.3k per section). At list prices that is about $0.30 per large-repo run on Sonnet 5.5 ($2 per million input tokens) or about $0.015 on Haiku 5.5; Bedrock prices can differ.
+**Cost.** A run has 17 sections (more for typed repos). Extra input tokens per run depend on the repository; these are measured examples, not a promise. A tiny library (`is-fullwidth-code-point`, Bedrock, Sonnet 5.5) took about 54k more: about 129k input tokens per run with file contents, about 75k with `PROMPT_FILES_MAX_CHARS=0`. A larger repo that fills the budget adds about 125k-150k (at most about 9.3k per section). At list prices that is about $0.30 per large-repo run on Sonnet 5.5 ($2 per million input tokens) or about $0.015 on Haiku 5.5; Bedrock prices can differ.
 
 **Tune it** on the worker: `PROMPT_FILES_MAX_CHARS=12000` halves the cost; `PROMPT_FILES_MAX_CHARS=0` turns file contents off (tree only, the old behavior). The smallest useful value is about `1500`: below about 1,350 the fixed header and footer leave no room and the section is empty. The setting is not part of the cache key: after you change it, run `reposwarm investigate <repo> --force` to redo cached sections.
 

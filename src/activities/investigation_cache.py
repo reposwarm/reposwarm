@@ -139,9 +139,16 @@ class InvestigationCache:
         self.logger.info(f"🗃️  STORAGE: Looking up previous investigation for {repo_name}")
         try:
             raw_data = self.storage_client.get_latest_investigation(repo_name)
+            if (raw_data and not str(raw_data.get('latest_commit') or '').strip()
+                    and not raw_data.get('analysis_timestamp')):
+                # reposwarm-api keeps its repo list in this table too: the row
+                # (analysis_timestamp 0, no commit, no branch) is not a past run.
+                self.logger.info("ℹ️  STORAGE: Latest row has no commit (repo list entry), not a past investigation")
+                raw_data = None
             if raw_data:
                 self.logger.info(f"✅ STORAGE: Found previous investigation")
                 # Parse raw data into Pydantic model for validation
+                original_prompt_metadata = raw_data.get('prompt_metadata')
                 try:
                     # Handle prompt_metadata conversion
                     if 'prompt_metadata' in raw_data and raw_data['prompt_metadata']:
@@ -154,6 +161,8 @@ class InvestigationCache:
                     return last_investigation
                 except Exception as parse_error:
                     self.logger.warning(f"⚠️  Failed to parse investigation metadata: {parse_error}")
+                    # The dict fallback below reads prompt_metadata with .get()
+                    raw_data['prompt_metadata'] = original_prompt_metadata
                     self.logger.warning(f"   Raw data: {raw_data}")
                     # Continue with raw data for backward compatibility
                     return raw_data
@@ -192,12 +201,14 @@ class InvestigationCache:
             last_timestamp = last_investigation.get('analysis_timestamp', 0)
             last_prompt_metadata = last_investigation.get('prompt_metadata', {})
         
-        # Convert timestamp to datetime for logging
-        last_investigation_date = datetime.fromtimestamp(last_timestamp, tz=timezone.utc)
+        # Convert timestamp to datetime for logging; 0 or missing = unknown, not 1970
+        last_investigation_date = (
+            datetime.fromtimestamp(last_timestamp, tz=timezone.utc) if last_timestamp else None
+        )
         
         self.logger.info(f"📜 LAST INVESTIGATION DETAILS:")
-        self.logger.info(f"   Date: {last_investigation_date.isoformat()}")
-        self.logger.info(f"   Branch: {last_branch}")
+        self.logger.info(f"   Date: {last_investigation_date.isoformat() if last_investigation_date else 'unknown'}")
+        self.logger.info(f"   Branch: {last_branch or '(default branch)'}")
         self.logger.info(f"   Commit: {last_commit[:8] if last_commit else 'unknown'}")
         
         # Log prompt metadata from last investigation
@@ -265,7 +276,8 @@ class InvestigationCache:
         self.logger.info(f"   Current: {current_state.branch_name}")
         self.logger.info(f"   Last:    {last_branch}")
         
-        if current_state.branch_name != last_branch:
+        # No saved branch = the default branch, which is what the clone checks out.
+        if last_branch and current_state.branch_name != last_branch:
             self.logger.info(f"✅ DECISION: Repository branch has changed since last investigation - NEEDS INVESTIGATION")
             return InvestigationDecision(
                 needs_investigation=True,
@@ -469,13 +481,14 @@ class InvestigationCache:
     ) -> InvestigationDecision:
         """Create a decision indicating no investigation is needed."""
         last_investigation_date = last_investigation_data['date']
+        when = last_investigation_date.isoformat() if last_investigation_date else "an unknown date"
         
         self.logger.info(f"🎯 FINAL DECISION: Repository {repo_name} hasn't changed since last investigation - SKIPPING INVESTIGATION")
-        self.logger.info(f"📅 Last investigation date: {last_investigation_date.isoformat()}")
+        self.logger.info(f"📅 Last investigation date: {when}")
         
         return InvestigationDecision(
             needs_investigation=False,
-            reason=f"No changes since last investigation on {last_investigation_date.isoformat()}",
+            reason=f"No changes since last investigation on {when}",
             latest_commit=current_state.commit_sha,
             branch_name=current_state.branch_name,
             last_investigation=self._get_raw_investigation_data(last_investigation)
