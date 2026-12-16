@@ -223,13 +223,17 @@ def sleepers():
 
 @pytest.fixture
 def hanging_git(tmp_path, monkeypatch):
-    """`git` on PATH runs the real git, except the subcommand in HANG, which starts a child that sleeps."""
+    """`git` on PATH runs the real git, except the subcommand in HANG, which starts a child that sleeps.
+
+    The child does not hold git's output pipes (as a transport helper may not), so
+    reading git's output does not wait for it.
+    """
     import shutil
     real = shutil.which("git")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "git").write_text(f'''#!/bin/sh
-for a in "$@"; do [ "$a" = "$HANG" ] && {{ sleep {MARK}; exit 1; }}; done
+for a in "$@"; do [ "$a" = "$HANG" ] && {{ sleep {MARK} </dev/null >/dev/null 2>&1; exit 1; }}; done
 exec "{real}" "$@"
 ''')
     (bin_dir / "git").chmod(0o755)
@@ -315,9 +319,60 @@ def test_fetch_timeout_is_below_the_clone_start_to_close():
     assert ia.GIT_FETCH_TIMEOUT_SECONDS + ia.GIT_LOCAL_TIMEOUT_SECONDS <= start_to_close
 
 
-def test_fetch_timeout_env(monkeypatch):
-    monkeypatch.setenv("GIT_FETCH_TIMEOUT_SECONDS", "120")
-    assert ia._seconds_from_env("GIT_FETCH_TIMEOUT_SECONDS", 540) == 120
-    for bad in ("x", "0", "-5"):
-        monkeypatch.setenv("GIT_FETCH_TIMEOUT_SECONDS", bad)
-        assert ia._seconds_from_env("GIT_FETCH_TIMEOUT_SECONDS", 540) == 540
+@pytest.mark.parametrize("value, seconds", [
+    ("120", 120), ("1", 1), ("540", 540),
+    ("900", 540),  # above the clone's start-to-close budget
+    ("99999999999999999999", 540),  # would overflow communicate(timeout=)
+    ("x", 540), ("1.5", 540), ("", 540), ("0", 540), ("-5", 540),
+])
+def test_fetch_timeout_env(monkeypatch, value, seconds):
+    monkeypatch.setenv("GIT_FETCH_TIMEOUT_SECONDS", value)
+    assert ia._seconds_from_env("GIT_FETCH_TIMEOUT_SECONDS", 540, 540) == seconds
+
+
+def test_any_error_while_git_runs_kills_its_group(hanging_git):
+    """Not only a timeout: here communicate() raises OverflowError for a huge timeout."""
+    hanging_git("fetch")
+    with pytest.raises(OverflowError):
+        ia._run_git(["git", "fetch"], 10 ** 20)
+    assert sleepers() == []
+
+
+def test_no_git_command_starts_after_the_groups_were_killed():
+    groups = ia._GitGroups()
+    groups.kill()
+    with pytest.raises(RuntimeError, match="abandoned"):
+        ia._run_git(["git", "--version"], 5, groups)
+
+
+def test_a_finished_command_leaves_no_group_to_kill():
+    groups = ia._GitGroups()
+    assert ia._run_git(["git", "--version"], 5, groups).returncode == 0
+    assert groups.pgids == set()  # a later kill() never signals a reused pid
+
+
+def test_on_a_timeout_no_group_member_is_alive_when_the_caller_sees_it(hanging_git, monkeypatch):
+    started = []
+    real_popen = subprocess.Popen
+
+    def popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        started.append(proc.pid)
+        return proc
+    monkeypatch.setattr(ia.subprocess, "Popen", popen)
+    import signal
+    import threading
+    real_killpg = os.killpg
+
+    def slow_death(pgid, sig):  # git goes at once, its child 0.3 s after the kill
+        if sig == signal.SIGKILL:
+            os.kill(pgid, sig)
+            threading.Timer(0.3, real_killpg, (pgid, sig)).start()
+        else:
+            real_killpg(pgid, sig)
+    monkeypatch.setattr(ia.os, "killpg", slow_death)
+    hanging_git("fetch")  # git (the wrapper) and its sleep child
+    with pytest.raises(subprocess.TimeoutExpired):
+        ia._run_git(["git", "fetch"], 0.5)
+
+    assert not ia._group_alive(started[-1])

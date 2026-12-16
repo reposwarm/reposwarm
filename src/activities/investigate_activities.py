@@ -1338,17 +1338,20 @@ CLONE_THREAD_WAIT_SECONDS = 60
 GIT_KILL_WAIT_SECONDS = 5  # after killing an abandoned job's git commands
 
 
-def _seconds_from_env(name: str, default: int) -> int:
+def _seconds_from_env(name: str, default: int, maximum: int) -> int:
+    """Whole seconds from env, kept in 1..maximum: not a whole number or below 1 gives default, above gives maximum."""
     try:
         value = int(os.environ.get(name, default))
     except ValueError:
         return default
-    return value if value > 0 else default
+    if value < 1:
+        return default
+    return min(value, maximum)
 
 
 # The fetch of the run's commit on a re-clone. The clone activity's start-to-close
 # is 10 min (600 s) for clone and fetch together; 540 s leaves 60 s for the rest.
-GIT_FETCH_TIMEOUT_SECONDS = _seconds_from_env("GIT_FETCH_TIMEOUT_SECONDS", 540)
+GIT_FETCH_TIMEOUT_SECONDS = _seconds_from_env("GIT_FETCH_TIMEOUT_SECONDS", 540, 540)
 GIT_LOCAL_TIMEOUT_SECONDS = 60   # checkout, rev-parse
 GIT_GROUP_EXIT_WAIT_SECONDS = 5  # after a kill, wait this long for the group's processes to go
 
@@ -1418,9 +1421,14 @@ def _run_git(cmd: list, timeout: float, groups: Optional["_GitGroups"] = None, e
     try:
         try:
             out, err = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
+        except BaseException:
+            # A timeout, or anything else (OverflowError for a huge timeout, a signal): git must
+            # not keep running while the caller removes its dir.
             _kill_group(proc.pid)
-            proc.communicate()
+            try:
+                proc.communicate()
+            except Exception:
+                pass
             raise
     finally:
         with groups.lock:
