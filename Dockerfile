@@ -9,7 +9,10 @@ ARG GIT_COMMIT=unknown
 # Install system dependencies
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        build-essential curl git ca-certificates \
+        build-essential curl git ca-certificates tini \
+    # tini is PID 1: it reaps orphaned git children (zombies) and passes SIGTERM
+    # to the worker. Fail the build if Debian ships another tini than 0.19.0.
+    && tini --version 2>&1 | grep -q 'tini version 0\.19\.0' \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
@@ -47,7 +50,7 @@ ENV GIT_COMMIT=${GIT_COMMIT}
 ENV TEMPORAL_SERVER_URL=localhost:7233
 ENV TEMPORAL_NAMESPACE=default
 ENV TEMPORAL_TASK_QUEUE=investigate-task-queue
-ENV TEMPORAL_IDENTITY=investigate-worker
+# No TEMPORAL_IDENTITY here: each worker defaults to investigate-worker-<hostname>-<pid>.
 ENV LOCAL_TESTING=false
 
 # Ensure proper logging output
@@ -58,6 +61,8 @@ ENV PYTHONIOENCODING=utf-8
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
     CMD python /app/src/health_check.py || exit 1
 
-# Run the worker
+# Run the worker under tini. On SIGTERM the worker stops polling and gives work
+# in flight WORKER_SHUTDOWN_GRACE_SECONDS (default 30, 0..90) before it exits.
 WORKDIR /app/src
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["python", "-m", "investigate_worker"]

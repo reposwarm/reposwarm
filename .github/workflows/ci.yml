@@ -112,6 +112,31 @@ jobs:
           print("no dev packages in image")
           EOF
 
+      - name: Smoke-test the image (tini is PID 1 and reaps orphaned children)
+        env:
+          IMAGE: ghcr.io/reposwarm/worker:pr-${{ github.event.pull_request.number }}
+        run: |
+          docker run --rm -i "$IMAGE" python - <<'EOF'
+          import glob, subprocess, sys, time
+          pid1 = open("/proc/1/comm").read().strip()
+          if pid1 != "tini":
+              sys.exit(f"PID 1 is {pid1!r}, not tini")
+          # The shell exits at once; its background sleep is orphaned to PID 1.
+          subprocess.run(["sh", "-c", "sleep 1 &"], check=True)
+          time.sleep(3)
+          zombies = []
+          for stat in glob.glob("/proc/[0-9]*/stat"):
+              try:
+                  fields = open(stat).read().rsplit(")", 1)[1].split()
+              except OSError:
+                  continue
+              if fields[0] == "Z":
+                  zombies.append(stat)
+          if zombies:
+              sys.exit(f"zombies left: {zombies}")
+          print("PID 1 is tini; no zombies")
+          EOF
+
   docker:
     needs: [integration-tests, changes]
     runs-on: ubuntu-latest
