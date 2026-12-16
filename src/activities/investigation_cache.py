@@ -8,6 +8,7 @@ managing the storage of investigation metadata.
 
 import json
 import logging
+import re
 from typing import Dict, Optional, Any
 from datetime import datetime, timezone
 
@@ -26,7 +27,8 @@ logger = logging.getLogger(__name__)
 
 
 def _saved_prompt_metadata(analysis_data: Any) -> Optional[Dict[str, Any]]:
-    """The prompt versions a saved run recorded, as prompt_metadata; None if it recorded none.
+    """The prompt versions a saved run recorded, as prompt_metadata; None if it recorded none
+    (or none in the plain shape below).
 
     save_investigation_metadata writes them inside analysis_data (as
     prompt_metadata and as prompt_versions); the DynamoDB row has no top-level
@@ -40,7 +42,16 @@ def _saved_prompt_metadata(analysis_data: Any) -> Optional[Dict[str, Any]]:
         versions = analysis_data.get('prompt_versions')
     if not isinstance(versions, dict) or not versions:
         return None
+    # Only plain names and numeric versions: these end up in log lines and in the decision's
+    # reason. Anything else counts as no saved versions (the repo runs when a prompt is past v1).
+    if not all(isinstance(k, str) and _PROMPT_NAME.fullmatch(k) and isinstance(v, str) and _VERSION.fullmatch(v)
+               for k, v in versions.items()):
+        return None
     return {'count': len(versions), 'versions': dict(versions)}
+
+
+_PROMPT_NAME = re.compile(r"[A-Za-z0-9_.-]{1,100}")
+_VERSION = re.compile(r"[0-9]{1,9}")
 
 
 class InvestigationCache:
@@ -165,8 +176,11 @@ class InvestigationCache:
                 raw_data = None
             if raw_data:
                 self.logger.info(f"✅ STORAGE: Found previous investigation")
-                if not raw_data.get('prompt_metadata'):
-                    raw_data['prompt_metadata'] = _saved_prompt_metadata(raw_data.get('analysis_data'))
+                # The top-level prompt_metadata (file storage) first, then the one the save puts in
+                # analysis_data; both through the same check.
+                raw_data['prompt_metadata'] = (
+                    _saved_prompt_metadata({'prompt_metadata': raw_data.get('prompt_metadata')})
+                    or _saved_prompt_metadata(raw_data.get('analysis_data')))
                 # Parse raw data into Pydantic model for validation
                 original_prompt_metadata = raw_data.get('prompt_metadata')
                 try:
@@ -180,10 +194,14 @@ class InvestigationCache:
                     last_investigation._raw_data = raw_data
                     return last_investigation
                 except Exception as parse_error:
-                    self.logger.warning(f"⚠️  Failed to parse investigation metadata: {parse_error}")
+                    # Field names only, never the row: it holds repository_url, which may carry a
+                    # password, and the pydantic text quotes the bad field's value.
+                    fields = sorted({str(err.get('loc', ('?',))[0]) for err in parse_error.errors()}) \
+                        if hasattr(parse_error, 'errors') else [type(parse_error).__name__]
+                    self.logger.warning(f"⚠️  Failed to parse investigation metadata (fields: {', '.join(fields)})")
                     # The dict fallback below reads prompt_metadata with .get()
                     raw_data['prompt_metadata'] = original_prompt_metadata
-                    self.logger.warning(f"   Raw data: {raw_data}")
+                    self.logger.warning(f"   Raw data keys: {sorted(map(str, raw_data))}")
                     # Continue with raw data for backward compatibility
                     return raw_data
             else:
@@ -197,10 +215,12 @@ class InvestigationCache:
                     last_investigation=None
                 )
         except Exception as e:
-            self.logger.error(f"💥 STORAGE ERROR: Failed to check storage for previous investigation: {e}")
+            from utils.log_safety import without_userinfo
+            error = without_userinfo(e, 500)
+            self.logger.error(f"💥 STORAGE ERROR: Failed to check storage for previous investigation: {error}")
             return InvestigationDecision(
                 needs_investigation=True,
-                reason=f"Unable to check previous investigations (storage error: {str(e)})",
+                reason=f"Unable to check previous investigations (storage error: {error})",
                 latest_commit=current_state.commit_sha,
                 branch_name=current_state.branch_name,
                 last_investigation=None

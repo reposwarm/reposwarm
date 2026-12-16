@@ -6,6 +6,7 @@ DynamoDBClient code (with an in-memory table) and check the next run.
 """
 
 import json
+import logging
 import os
 import sys
 
@@ -183,3 +184,60 @@ def test_the_api_repo_list_row_is_not_a_past_run(cache, table):
     table.put_item({"repository_name": "demo", "analysis_timestamp": 0, "url": "https://github.com/o/demo"})
 
     assert check(cache).reason == "No previous investigation found"
+
+
+def test_empty_top_level_prompt_metadata_is_filled_from_analysis_data(cache, table):
+    table.put_item({"repository_name": "demo", "analysis_timestamp": 1700000000, "latest_commit": COMMIT,
+                    "branch_name": "main", "prompt_metadata": {},
+                    "analysis_data": json.dumps({"prompt_versions": VERSIONS})})
+
+    assert check(cache).needs_investigation is False
+
+
+def test_prompt_metadata_wins_over_prompt_versions_when_they_differ(cache, table):
+    old_row(table, {"prompt_metadata": {"count": 3, "versions": VERSIONS},
+                    "prompt_versions": {**VERSIONS, "hl_overview": "1"}})
+
+    assert check(cache).needs_investigation is False
+    assert check(cache, {**VERSIONS, "hl_overview": "1"}).reason == "Prompt 'hl_overview' version changed (v3 → v1)"
+
+
+PW = "hunter2-FAKE-pw"
+URL_WITH_PW = f"https://u:{PW}@git.local/o/demo"
+
+
+def secret_row(table, analysis_data=None, **top):
+    table.put_item({"repository_name": "demo", "analysis_timestamp": 1700000000, "latest_commit": COMMIT,
+                    "branch_name": "main", "repository_url": URL_WITH_PW,
+                    **({} if analysis_data is None else {"analysis_data": json.dumps(analysis_data)}), **top})
+
+
+@pytest.mark.parametrize("analysis_data, top", [
+    ({"prompt_versions": {"hl_overview": 3, "module_deep_dive": 2, "monitoring": 1}}, {}),  # ints
+    ({"prompt_versions": {"hl_overview": "3.0", "module_deep_dive": "2", "monitoring": "1"}}, {}),
+    ({"prompt_versions": {"hl_overview": URL_WITH_PW, "module_deep_dive": "2", "monitoring": "1"}}, {}),
+    ({"prompt_versions": {URL_WITH_PW: "3", "module_deep_dive": "2", "monitoring": "1"}}, {}),
+    (None, {"prompt_metadata": {"count": 3, "versions": {"hl_overview": 3}}}),  # file-storage shape, bad
+    (None, {"prompt_metadata": {"count": "x", "versions": {"hl_overview": URL_WITH_PW}}}),
+    (None, {"latest_commit": "   "}),  # InvestigationMetadata itself fails
+    (None, {"repository_url": [URL_WITH_PW]}),  # ... and its error text quotes the bad value
+])
+def test_odd_rows_run_and_no_log_or_reason_holds_the_url_password(cache, table, caplog, analysis_data, top):
+    caplog.set_level(logging.DEBUG)
+    secret_row(table, analysis_data, **top)
+
+    decision = check(cache)
+
+    assert decision.needs_investigation is True
+    assert PW not in caplog.text
+    assert PW not in decision.reason
+
+
+def test_a_storage_error_hides_url_userinfo(cache, table, caplog):
+    caplog.set_level(logging.DEBUG)
+    table.query = lambda **kw: (_ for _ in ()).throw(RuntimeError(f"cannot reach {URL_WITH_PW}"))
+
+    decision = check(cache)
+
+    assert decision.needs_investigation is True and "https://***@git.local" in decision.reason
+    assert PW not in caplog.text and PW not in decision.reason

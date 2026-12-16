@@ -8,6 +8,7 @@ architecture hub storage, similar to how Harvester uses S3.
 import os
 import json
 import logging
+import time
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -199,32 +200,30 @@ class DynamoDBClient:
             logger.error(f"Error reading from DynamoDB: {e}")
             raise
     
-    def list_registered_repos(self) -> Dict[str, Dict[str, Any]]:
-        """The enabled repos registered through reposwarm-api (CLI, UI), as repos.json's "repositories".
+    def list_registered_repos(self, deadline: Optional[float] = None) -> List[Dict[str, Any]]:
+        """The rows reposwarm-api keeps for its repo list: analysis_timestamp 0.
 
-        reposwarm-api keeps one row per repo in this table: analysis_timestamp 0,
-        the name as repository_name, `url`, `enabled`. Its other rows at 0 are
-        named `_...` (prompts, config, tokens). A row whose `enabled` is not
-        true or missing is left out.
+        Only repository_name, url and enabled come back (a projection: the scan
+        still reads, and is billed for, every item in the table; the filter and
+        projection only cut what is sent). Which rows the daily run may start is
+        decided by the caller. deadline: time.monotonic() value; past it, the next
+        page is not read and TimeoutError is raised.
         """
-        kwargs: Dict[str, Any] = {'FilterExpression': Attr('analysis_timestamp').eq(0)}
-        repos: Dict[str, Dict[str, Any]] = {}
+        kwargs: Dict[str, Any] = {
+            'FilterExpression': Attr('analysis_timestamp').eq(0),
+            'ProjectionExpression': '#n, #u, #e',
+            'ExpressionAttributeNames': {'#n': 'repository_name', '#u': 'url', '#e': 'enabled'},
+        }
+        rows: List[Dict[str, Any]] = []
         while True:
+            if deadline is not None and time.monotonic() > deadline:
+                raise TimeoutError("the table scan passed its time budget")
             response = self.table.scan(**kwargs)
-            for item in response.get('Items', []):
-                name = item.get('repository_name')
-                if not isinstance(name, str) or not name or name.startswith('_'):
-                    continue
-                enabled = item.get('enabled', True)
-                if not (enabled is True or (isinstance(enabled, str) and enabled.strip().lower() == 'true')):
-                    logger.info(f"Registered repo {name} is not enabled; left out of the daily list")
-                    continue
-                # The url is passed as stored: a bad one fails only that repo's request model.
-                repos[name] = {'url': item.get('url')}
+            rows.extend(response.get('Items', []))
+            # An empty page can still have a next one (the filter runs after the read).
             if not response.get('LastEvaluatedKey'):
-                break
+                return rows
             kwargs['ExclusiveStartKey'] = response['LastEvaluatedKey']
-        return dict(sorted(repos.items()))
 
     def get_latest_analysis(self, 
                            repository_name: str,

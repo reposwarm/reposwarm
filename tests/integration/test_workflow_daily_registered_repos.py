@@ -9,6 +9,7 @@ waits on its first activity.
 import asyncio
 import os
 import sys
+import time
 import uuid
 
 import pytest
@@ -31,10 +32,11 @@ QUEUE = "investigate-task-queue"
 
 
 class FakeTable:
-    def __init__(self, items):
-        self.items = items
+    def __init__(self, items, delay=0.0):
+        self.items, self.delay = items, delay
 
-    def scan(self, FilterExpression, ExclusiveStartKey=None):
+    def scan(self, FilterExpression, ExclusiveStartKey=None, **projection):
+        time.sleep(self.delay)
         attr, value = FilterExpression.get_expression()["values"]
         return {"Items": [i for i in self.items if i.get(attr.name) == value]}
 
@@ -42,10 +44,11 @@ class FakeTable:
 @pytest.fixture
 def table(monkeypatch):
     monkeypatch.delenv("REPOS_SOURCE", raising=False)
+    monkeypatch.setenv("PROMPT_CONTEXT_STORAGE", "dynamodb")
 
-    def use(items):
+    def use(items, delay=0.0):
         client = DynamoDBClient.__new__(DynamoDBClient)
-        client.table_name, client.table = "test", FakeTable(items)
+        client.table_name, client.table = "test", FakeTable(items, delay)
         monkeypatch.setattr(dynamodb_client, "get_dynamodb_client", lambda: client)
     return use
 
@@ -75,7 +78,7 @@ async def _first_cycle(want=0):
             handle = await env.client.start_workflow(
                 "InvestigateReposWorkflow", {}, id=f"daily-{uuid.uuid4()}", task_queue=QUEUE)
             events = []
-            for _ in range(200):
+            for _ in range(400):
                 events = [e async for e in handle.fetch_history_events()]
                 # want: children expected; repos start in name order, so decoys named to sort first
                 # would already show.
@@ -125,6 +128,7 @@ async def test_a_bad_registered_url_costs_only_that_repo(table, url):
 
 @pytest.mark.parametrize("source", [None, "bogus"])
 async def test_table_error_or_bad_source_starts_nothing_and_keeps_the_daily_workflow(monkeypatch, source):
+    monkeypatch.setenv("PROMPT_CONTEXT_STORAGE", "dynamodb")
     if source is None:
         monkeypatch.delenv("REPOS_SOURCE", raising=False)
     else:
@@ -139,3 +143,16 @@ async def test_table_error_or_bad_source_starts_nothing_and_keeps_the_daily_work
     # The cycle ends failed and sleeps; the time-skipping server may already be past the sleep.
     assert status in (WorkflowExecutionStatus.RUNNING, WorkflowExecutionStatus.CONTINUED_AS_NEW)
     assert _cycle_sleep_started(events) and _children(events) == []
+
+
+async def test_a_table_read_slower_than_the_activity_timeout_does_not_end_the_daily_workflow(table):
+    """MF1: 33 s per scan is past read_repos_config's 30 s start-to-close; the 20 s budget answers first."""
+    table([_row("mine")], delay=33)
+
+    started = time.monotonic()
+    status, events = await _first_cycle()
+
+    assert status in (WorkflowExecutionStatus.RUNNING, WorkflowExecutionStatus.CONTINUED_AS_NEW)
+    assert _cycle_sleep_started(events) and _children(events) == []
+    assert EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT not in _types(events)
+    assert time.monotonic() - started < 30
