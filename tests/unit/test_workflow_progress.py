@@ -93,6 +93,7 @@ class TestWorkflowProgressTracking:
                 "temp_dir": "/tmp",
                 "status": "success"
             })
+            mock_workflow.start_activity = mock_workflow.execute_activity  # the clone (CORE-13)
 
             await workflow_instance._clone_repository("https://github.com/test/repo", "test-repo")
 

@@ -122,6 +122,7 @@ class TestActivityTimeoutValues:
         with patch("workflows.investigate_single_repo_workflow.workflow") as mock_workflow:
             mock_workflow.now.return_value = Mock()
             mock_workflow.execute_activity = AsyncMock(return_value=mock_clone_result)
+            mock_workflow.start_activity = mock_workflow.execute_activity  # the clone (CORE-13)
 
             await instance._clone_repository(
                 repo_url="https://github.com/test/repo",
@@ -170,6 +171,7 @@ class TestActivityTimeoutValues:
         with patch("workflows.investigate_single_repo_workflow.workflow") as mock_workflow:
             mock_workflow.now.return_value = Mock()
             mock_workflow.execute_activity = AsyncMock(return_value=mock_clone_result)
+            mock_workflow.start_activity = mock_workflow.execute_activity  # the clone (CORE-13)
 
             await instance._clone_repository(
                 repo_url="https://github.com/test/repo",
