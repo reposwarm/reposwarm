@@ -9,6 +9,7 @@ import subprocess
 from urllib.parse import urlparse, urlunparse
 from .utils import Utils
 from utils.git_process import _GitGroups, _run_git
+from utils.log_safety import without_userinfo
 
 # A clone command alone (the clone activity's job deadline may cut it shorter): under the
 # clone activity's 600 s start-to-close, so a hung git is killed before the server gives up.
@@ -110,44 +111,10 @@ class GitRepositoryManager:
         return self._provider_for_url(url) == 'azure'
 
     def _sanitize_url_for_logging(self, url: str) -> str:
-        """
-        Remove sensitive information from URLs for safe logging.
-        
-        Args:
-            url: URL that may contain authentication tokens or passwords
-            
-        Returns:
-            Sanitized URL safe for logging
-        """
-        # If it's not a URL, return as is
-        if not url or not url.startswith(('http://', 'https://')):
-            return url
-        
-        parsed = urlparse(url)
-        
-        # Remove authentication info from the URL
-        if parsed.username or parsed.password:
-            # Reconstruct URL without auth
-            sanitized_netloc = parsed.hostname or ''
-            if parsed.port:
-                sanitized_netloc += f":{parsed.port}"
-            
-            sanitized_url = urlunparse((
-                parsed.scheme,
-                sanitized_netloc,
-                parsed.path,
-                parsed.params,
-                parsed.query,
-                parsed.fragment
-            ))
-            
-            # Add indication that auth was present
-            return f"{sanitized_url} (authentication hidden)"
-        
-        # Check if token is embedded in the URL string (e.g., after @)
-        if self.github_token and self.github_token in url:
+        """The URL with its userinfo replaced by `***` (utils.log_safety, the one rule) and the GitHub token hidden."""
+        url = without_userinfo(url) if url else url
+        if self.github_token and url and self.github_token in url:
             return url.replace(self.github_token, '***HIDDEN***')
-        
         return url
     
 
@@ -183,7 +150,7 @@ class GitRepositoryManager:
                 )
                 self.logger.debug("Stripped credentials from git remote URL")
         except Exception as e:
-            self.logger.debug(f"Could not strip credentials from remote: {e}")
+            self.logger.debug(f"Could not strip credentials from remote: {without_userinfo(e)}")
 
     def clone_or_update(self, repo_location: str, target_dir: str) -> str:
         """
@@ -289,7 +256,7 @@ class GitRepositoryManager:
         for secret in secrets:
             if secret and secret in error_msg:
                 error_msg = error_msg.replace(secret, '***')
-        return error_msg
+        return without_userinfo(error_msg)
     
     def _is_existing_repo(self, repo_dir: str) -> bool:
         """Check if a directory contains a valid Git repository."""

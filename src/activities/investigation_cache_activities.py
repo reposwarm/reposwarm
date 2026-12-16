@@ -14,6 +14,7 @@ from temporalio import activity
 
 from .investigation_cache import InvestigationCache
 from .clone_location import require_clone
+from utils.log_safety import without_userinfo
 from models.investigation import RepositoryState
 from models.activities import CacheCheckInput, CacheCheckOutput, SaveMetadataInput, SaveMetadataOutput
 
@@ -35,7 +36,7 @@ async def check_if_repo_needs_investigation(
         CacheCheckOutput with investigation decision details
     """
     activity.logger.info(f"🎯 ACTIVITY: check_if_repo_needs_investigation called for {input_params.repo_name}")
-    activity.logger.info(f"   repo_url: {input_params.repo_url}")
+    activity.logger.info(f"   repo_url: {without_userinfo(input_params.repo_url)}")
     activity.logger.info(f"   repo_path: {input_params.repo_path}")
     if input_params.prompt_versions:
         activity.logger.info(f"   prompt_versions: {len(input_params.prompt_versions)} prompts provided")
@@ -79,7 +80,7 @@ async def check_if_repo_needs_investigation(
         )
         
     except Exception as e:
-        activity.logger.error(f"💥 ACTIVITY ERROR: Error checking if repo needs investigation: {e}")
+        activity.logger.error(f"💥 ACTIVITY ERROR: Error checking if repo needs investigation: {without_userinfo(e)}")
         # On error, default to investigating
         activity.logger.info(f"⚠️  ACTIVITY FALLBACK: Defaulting to needs_investigation=True due to error")
         
@@ -89,7 +90,7 @@ async def check_if_repo_needs_investigation(
             branch_name = _get_current_branch(input_params.repo_path)
             activity.logger.info(f"📊 Retrieved commit info despite error: commit={latest_commit[:8]}, branch={branch_name}")
         except Exception as git_error:
-            activity.logger.warning(f"Could not retrieve git info: {git_error}")
+            activity.logger.warning(f"Could not retrieve git info: {without_userinfo(git_error)}")
             latest_commit = None
             branch_name = None
         
@@ -116,7 +117,7 @@ async def save_investigation_metadata(
         SaveMetadataOutput with save status
     """
     activity.logger.info(f"🎯 ACTIVITY: save_investigation_metadata called for {input_params.repo_name}")
-    activity.logger.info(f"   repo_url: {input_params.repo_url}")
+    activity.logger.info(f"   repo_url: {without_userinfo(input_params.repo_url)}")
     activity.logger.info(f"   latest_commit: {input_params.latest_commit[:8] if input_params.latest_commit else 'None'}")
     activity.logger.info(f"   branch_name: {input_params.branch_name}")
     activity.logger.info(f"   analysis_summary provided: {input_params.analysis_summary is not None}")
@@ -156,7 +157,7 @@ async def save_investigation_metadata(
         )
         
     except Exception as e:
-        activity.logger.error(f"💥 ACTIVITY ERROR: Failed to save investigation metadata: {e}")
+        activity.logger.error(f"💥 ACTIVITY ERROR: Failed to save investigation metadata: {without_userinfo(e)}")
         return SaveMetadataOutput(
             status="error",
             message=f"Failed to save investigation metadata: {str(e)}",

@@ -11,6 +11,7 @@ from temporalio.contrib.pydantic import pydantic_data_converter
 from workflows.investigate_repos_workflow import InvestigateReposWorkflow
 from workflows.investigate_single_repo_workflow import InvestigateSingleRepoWorkflow
 from models import InvestigateReposRequest, InvestigateSingleRepoRequest, ConfigOverrides
+from utils.log_safety import without_userinfo
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -74,7 +75,7 @@ async def run_investigate_repos_workflow(client: Client, force: bool = False,
         task_timeout=timedelta(minutes=60),  # 60 minutes for workflow task execution
         execution_timeout=timedelta(days=365),  # Long timeout for continuous mode
     )
-    logger.info(f"InvestigateReposWorkflow result: {result}")
+    logger.info(f"InvestigateReposWorkflow result: {without_userinfo(result)}")
     return result
 
 async def run_investigate_single_repo_workflow(client: Client, repo_identifier: str, 
@@ -153,9 +154,9 @@ async def run_investigate_single_repo_workflow(client: Client, repo_identifier: 
     workflow_id = f"investigate-single-repo-{repo_name}-{uuid.uuid4().hex[:8]}"
     
     logger.info(f"Starting InvestigateSingleRepoWorkflow on task queue: {task_queue}")
-    logger.info(f"Using workflow ID: {workflow_id}")
-    logger.info(f"Repository: {repo_name} ({final_repo_type})")
-    logger.info(f"URL: {repo_url}")
+    logger.info(f"Using workflow ID: {without_userinfo(workflow_id)}")
+    logger.info(f"Repository: {without_userinfo(repo_name)} ({final_repo_type})")
+    logger.info(f"URL: {without_userinfo(repo_url)}")
     
     if force:
         logger.info("🚀 Force flag enabled - will investigate regardless of cache")
@@ -195,7 +196,7 @@ async def run_investigate_single_repo_workflow(client: Client, repo_identifier: 
         task_timeout=timedelta(minutes=60),  # 60 minutes for workflow task execution
         execution_timeout=timedelta(hours=2),  # 2 hours max for single repo investigation
     )
-    logger.info(f"InvestigateSingleRepoWorkflow result: {result}")
+    logger.info(f"InvestigateSingleRepoWorkflow result: {without_userinfo(result)}")
     return result
 
 async def main():

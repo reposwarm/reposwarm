@@ -25,11 +25,15 @@ from pathlib import Path
 import threading
 import time
 
-# Configure logging immediately
+# Configure logging immediately. Every line, SDK tracebacks included, goes out with no URL
+# userinfo (a repo name or workflow id typed as a URL, a library's error text).
+from utils.log_safety import UserinfoFilter
+_log_handler = logging.StreamHandler(sys.stdout)
+_log_handler.addFilter(UserinfoFilter())
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[logging.StreamHandler(sys.stdout)]
+    handlers=[_log_handler]
 )
 logger = logging.getLogger(__name__)
 
