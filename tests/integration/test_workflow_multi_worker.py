@@ -15,6 +15,7 @@ that end the run: no clone to be had, and no commit.
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -25,6 +26,7 @@ import time
 import uuid
 from datetime import timedelta
 from pathlib import Path
+from typing import Optional
 
 import pytest
 
@@ -41,7 +43,7 @@ from activities.clone_location import REPO_MISSING  # noqa: E402
 from models.activities import CacheCheckInput, CacheCheckOutput  # noqa: E402
 from workflows.investigate_repos_workflow import InvestigateReposWorkflow  # noqa: E402
 from workflows.investigate_single_repo_workflow import (  # noqa: E402
-    CLEANUP_PATCH, CLONE_CANCEL_PATCH, COMMIT_CHECK_PATCH, COMMIT_PATCH, OLD_HOLDER_PATCH, PIN_PATCH, RECLONE_PATCH,
+    CLEANUP_PATCH, CLONE_CANCEL_PATCH, CLONE_NO_RETRY_PATCH, COMMIT_CHECK_PATCH, COMMIT_PATCH, OLD_HOLDER_PATCH, PIN_PATCH, RECLONE_PATCH,
     InvestigateSingleRepoWorkflow,
 )
 
@@ -473,6 +475,10 @@ HISTORIES_WITH_MARKERS = {
     # CORE-13, recorded by the cancel tests at the end of this file (local paths and host name replaced).
     "single_repo_history_core13_cancel_during_clone.json": {PIN_PATCH, CLONE_CANCEL_PATCH},
     "single_repo_history_core13_cancel_during_reclone.json": {PIN_PATCH, RECLONE_PATCH, CLONE_CANCEL_PATCH},
+    # CORE-17, recorded by the tests of the same names (host name replaced): the cancel stops
+    # a hung clone's retries (dev server); the cancel and then the clone's result in one task.
+    "single_repo_history_core17_cancel_during_hung_clone.json": {PIN_PATCH, CLONE_CANCEL_PATCH, CLONE_NO_RETRY_PATCH},
+    "single_repo_history_core17_cancel_then_clone_result.json": {PIN_PATCH, CLONE_CANCEL_PATCH, CLONE_NO_RETRY_PATCH},
 }
 
 
@@ -522,7 +528,7 @@ def test_every_patch_id_has_a_recorded_history():
     """A new workflow.patched id fails here until a history recorded with it is in HISTORIES_WITH_MARKERS."""
     in_code = _patch_ids_in_code()
     assert {PIN_PATCH, RECLONE_PATCH, COMMIT_PATCH, CLEANUP_PATCH, COMMIT_CHECK_PATCH, OLD_HOLDER_PATCH,
-            CLONE_CANCEL_PATCH} <= in_code
+            CLONE_CANCEL_PATCH, CLONE_NO_RETRY_PATCH} <= in_code
     assert set().union(*HISTORIES_WITH_MARKERS.values()) == in_code
 
 
@@ -770,11 +776,13 @@ def clone_waits(release: asyncio.Event, started: asyncio.Event, paths=("/clone/d
 
 
 async def _cancelled_during_clone(monkeypatch, *, paths=("/clone/demo",), extra=(), stop_workflow_worker=False,
-                                  clone=None, release=None, started=None):
+                                  clone=None, release=None, started=None, server=None, cancel_first=False):
     """Cancel the run while its last clone runs; the clone then finishes. Returns the history.
 
     stop_workflow_worker: the workflow worker is stopped first, so the clone's result
     and the cancel reach the run in one workflow task (cancel just after the clone).
+    server: run on this dev server instead of the time-skipping one, which retries an
+    activity after a cancel request (a real server does not).
     """
     import workflows.investigate_single_repo_workflow as wf
     monkeypatch.setattr(wf, "PINNED_START_TIMEOUT", timedelta(seconds=2))
@@ -783,7 +791,8 @@ async def _cancelled_during_clone(monkeypatch, *, paths=("/clone/demo",), extra=
     cleanups.clear()
     model_calls.clear()
     acts = [health, prompts, claude, clone or clone_waits(release, started, paths), cache_ok, cleanup, *extra]
-    async with await WorkflowEnvironment.start_time_skipping(data_converter=pydantic_data_converter) as env:
+    async with (contextlib.nullcontext(server) if server else
+                await WorkflowEnvironment.start_time_skipping(data_converter=pydantic_data_converter)) as env:
         def worker(q):
             return Worker(env.client, task_queue=q, activities=acts,
                           workflows=[InvestigateSingleRepoWorkflow] if q == QUEUE else [],
@@ -799,9 +808,14 @@ async def _cancelled_during_clone(monkeypatch, *, paths=("/clone/demo",), extra=
             await asyncio.wait_for(started.wait(), 60)
             if stop_workflow_worker:
                 await workers[0].shutdown()
-                release.set()
-                await asyncio.sleep(1)  # the clone's result is in history, no workflow task has run
-                await handle.cancel()
+                if cancel_first:  # the cancel, then the clone's result, in one workflow task
+                    await handle.cancel()
+                    release.set()
+                    await asyncio.sleep(1)
+                else:
+                    release.set()
+                    await asyncio.sleep(1)  # the clone's result is in history, no workflow task has run
+                    await handle.cancel()
                 workers[0] = worker(QUEUE)
                 asyncio.ensure_future(workers[0].run())
             else:
@@ -835,6 +849,14 @@ async def test_cancel_just_after_the_clone_removes_it(monkeypatch):
     assert CLONE_CANCEL_PATCH in markers(history)
 
 
+async def test_cancel_then_the_clone_result_in_one_workflow_task_removes_it(monkeypatch):
+    """The cancel comes first: the run must take the result before it cancels the clone (CORE-17)."""
+    history = await _cancelled_during_clone(monkeypatch, stop_workflow_worker=True, cancel_first=True)
+
+    assert cleanups == [("own", "/clone/demo")]
+    assert CLONE_CANCEL_PATCH in markers(history)
+
+
 async def test_cancel_during_a_reclone_removes_both_clones(monkeypatch):
     """The first clone is lost (RepoMissing), the re-clone is cancelled: neither stays."""
     history = await _cancelled_during_clone(monkeypatch, paths=("/clone/first", "/clone/second"),
@@ -859,10 +881,10 @@ def clone_fails_after_release(release: asyncio.Event, started: asyncio.Event, *,
     return clone
 
 
-async def _clone_fails_after_cancel(monkeypatch, **kw):
+async def _clone_fails_after_cancel(monkeypatch, server=None, **kw):
     release, started = asyncio.Event(), asyncio.Event()
     await _cancelled_during_clone(monkeypatch, clone=clone_fails_after_release(release, started, **kw),
-                                  release=release, started=started)
+                                  release=release, started=started, server=server)
 
 
 async def test_clone_that_fails_after_the_cancel_ends_the_run_cancelled(monkeypatch):
@@ -880,9 +902,188 @@ async def test_failed_clone_after_the_cancel_does_not_fall_back_to_the_shared_qu
     assert cleanups == [] and model_calls == []
 
 
-async def test_every_attempt_failing_after_the_cancel_ends_the_run_cancelled(monkeypatch):
-    """Retryable failures: all 3 attempts (10 s and 20 s backoff), then CANCELED."""
-    await _clone_fails_after_cancel(monkeypatch, retryable=True)
+async def test_a_retryable_failure_after_the_cancel_ends_the_run_cancelled(monkeypatch, server):
+    """A retryable failure after the cancel: no second attempt (CORE-17; CORE-13 ran all 3), CANCELED."""
+    await _clone_fails_after_cancel(monkeypatch, server=server, retryable=True)
 
-    assert clone_count == [f"{QUEUE}-clone"] * 3
+    assert clone_count == [f"{QUEUE}-clone"]
     assert cleanups == [] and model_calls == []
+
+
+# --- CORE-17: a cancel stops the clone's retries (AWS e2e run 6, R6-2) --------------
+# On a dead git server each attempt hangs to its start-to-close timeout. CORE-13 waited
+# for the clone with its retries, so a cancelled run started new attempts and stayed
+# open (on AWS a new attempt began 9 min after the cancel). These run on the dev server:
+# the time-skipping server retries an activity after a cancel request; a real one does not.
+
+ATTEMPT_BOUND = 3  # seconds: CLONE_START_TO_CLOSE in these tests
+attempts = []  # (task queue, attempt) of each clone attempt
+
+
+def clone_by_attempt(*modes, queue="own"):
+    """Attempt n does modes[n-1] (the last mode repeats): "hang", "fail" (retryable) or "ok"."""
+    @activity.defn(name="clone_repository_activity")
+    async def clone(repo_url: str, repo_name: str, commit: Optional[str] = None) -> dict:
+        info = activity.info()
+        attempts.append((info.task_queue, info.attempt))
+        mode = modes[min(len(attempts), len(modes)) - 1]
+        if mode == "hang":
+            await asyncio.sleep(3600)
+        if mode == "fail":
+            raise ApplicationError("git server refused the connection")
+        path = f"/clone/{len(attempts)}"
+        return {"repo_path": path, "temp_dir": path, "status": "success", "worker_task_queue": queue,
+                "head": commit or RUN_COMMIT}
+    return clone
+
+
+@contextlib.asynccontextmanager
+async def _run(server, monkeypatch, acts, queues=(QUEUE, f"{QUEUE}-clone", "own"), clone_queue_start=120):
+    import workflows.investigate_single_repo_workflow as wf
+    monkeypatch.setattr(wf, "PINNED_START_TIMEOUT", timedelta(seconds=2))
+    monkeypatch.setattr(wf, "CLONE_QUEUE_START_TIMEOUT", timedelta(seconds=clone_queue_start))
+    monkeypatch.setattr(wf, "CLONE_START_TO_CLOSE", timedelta(seconds=ATTEMPT_BOUND))
+    attempts.clear()
+    cleanups.clear()
+    model_calls.clear()
+    acts = [health, prompts, claude, cleanup, *acts]
+
+    def worker(q):
+        return Worker(server.client, task_queue=q, activities=acts,
+                      workflows=[InvestigateSingleRepoWorkflow] if q == QUEUE else [],
+                      workflow_runner=UnsandboxedWorkflowRunner(), max_cached_workflows=0)
+    workers = {q: worker(q) for q in queues}
+    for w in workers.values():
+        asyncio.ensure_future(w.run())
+    handle = await server.client.start_workflow(
+        InvestigateSingleRepoWorkflow.run,
+        {"repo_name": "demo", "repo_url": "https://github.com/example/demo", "force": True},
+        id=f"core17-{uuid.uuid4().hex[:6]}", task_queue=QUEUE, execution_timeout=timedelta(minutes=5))
+    try:
+        yield handle, workers, worker
+    finally:
+        for w in workers.values():
+            await w.shutdown()
+
+
+async def _until(check, what, timeout=30):
+    end = time.time() + timeout
+    while time.time() < end:
+        if check():
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+async def _ends_cancelled(handle, within):
+    """The run ends CANCELED within `within` seconds; its history replays."""
+    from temporalio.exceptions import CancelledError
+    sent = time.time()
+    with pytest.raises(WorkflowFailureError) as failure:
+        await asyncio.wait_for(handle.result(), 60)
+    took = time.time() - sent
+    assert isinstance(failure.value.cause, CancelledError), failure.value.cause
+    assert took < within, f"closed {took:.1f} s after the cancel"
+    history = await handle.fetch_history()
+    await REPLAYER.replay_workflow(history)
+    return history
+
+
+async def test_cancel_during_a_hung_clone_ends_within_one_attempt(monkeypatch, server):
+    """R6-2: the attempt hangs to its timeout; no attempt after it, the run ends CANCELED."""
+    async with _run(server, monkeypatch, [clone_by_attempt("hang"), cache_ok]) as (handle, _, _w):
+        await _until(lambda: attempts, "the first clone attempt")
+        await handle.cancel()
+        history = await _ends_cancelled(handle, within=ATTEMPT_BOUND + 3)
+
+    assert attempts == [(f"{QUEUE}-clone", 1)] and model_calls == [] and cleanups == []
+    assert {CLONE_CANCEL_PATCH, CLONE_NO_RETRY_PATCH} <= markers(history)
+
+
+async def test_hung_clone_without_a_cancel_keeps_its_retries(monkeypatch, server):
+    """Not cancelled: attempts 1 and 2 time out, attempt 3 clones; the run goes on (here to CommitUnknown)."""
+    async with _run(server, monkeypatch, [clone_by_attempt("hang", "hang", "ok"), cache_no_commit]) as (handle, _, _w):
+        with pytest.raises(WorkflowFailureError) as failure:
+            await asyncio.wait_for(handle.result(), 90)
+        history = await handle.fetch_history()
+
+    assert isinstance(failure.value.cause, ApplicationError) and failure.value.cause.type == "CommitUnknown"
+    assert attempts == [(f"{QUEUE}-clone", n) for n in (1, 2, 3)]
+    assert cleanups == [("own", "/clone/3")] and CLONE_NO_RETRY_PATCH not in markers(history)
+    await REPLAYER.replay_workflow(history)
+
+
+async def test_cancel_in_the_retry_backoff_ends_the_run_at_once(monkeypatch, server):
+    """Attempt 1 failed; the cancel comes in the 10 s backoff: no attempt 2."""
+    async with _run(server, monkeypatch, [clone_by_attempt("fail", "ok"), cache_ok]) as (handle, _, _w):
+        await _until(lambda: attempts, "the first clone attempt")
+        await asyncio.sleep(1)
+        await handle.cancel()
+        await _ends_cancelled(handle, within=3)
+
+    assert attempts == [(f"{QUEUE}-clone", 1)] and cleanups == []
+
+
+async def test_cancel_before_the_clone_starts_ends_the_run_at_once(monkeypatch, server):
+    """Nobody polls the clone queue yet: the run is cancelled, no clone anywhere (not on the shared queue)."""
+    async with _run(server, monkeypatch, [clone_by_attempt("ok"), cache_ok], queues=(QUEUE, "own")) as (handle, _, _w):
+        async def scheduled():
+            return any(e.HasField("activity_task_scheduled_event_attributes")
+                       and e.activity_task_scheduled_event_attributes.activity_type.name == "clone_repository_activity"
+                       for e in (await handle.fetch_history()).events)
+        end = time.time() + 30
+        while not await scheduled():
+            assert time.time() < end, "no clone scheduled"
+            await asyncio.sleep(0.1)
+        await handle.cancel()
+        await _ends_cancelled(handle, within=3)
+
+    assert attempts == [] and cleanups == []
+
+
+async def test_cancel_during_the_shared_queue_fallback_clone(monkeypatch, server):
+    """No worker polls the clone queue (2 s here); the fallback clone on the shared queue hangs."""
+    async with _run(server, monkeypatch, [clone_by_attempt("hang"), cache_ok], queues=(QUEUE, "own"),
+                    clone_queue_start=2) as (handle, _, _w):
+        await _until(lambda: attempts, "the fallback clone attempt")
+        await handle.cancel()
+        await _ends_cancelled(handle, within=ATTEMPT_BOUND + 3)
+
+    assert attempts == [(QUEUE, 1)] and cleanups == []
+
+
+async def test_cancel_during_a_hung_reclone(monkeypatch, server):
+    """The holder lost the first clone (RepoMissing); the re-clone hangs; the first clone is still removed."""
+    async with _run(server, monkeypatch, [clone_by_attempt("ok", "hang"), cache_ok, structure_missing]) as (handle, _, _w):
+        await _until(lambda: len(attempts) == 2, "the re-clone attempt")
+        await handle.cancel()
+        await _ends_cancelled(handle, within=ATTEMPT_BOUND + 3)
+
+    assert attempts == [(f"{QUEUE}-clone", 1)] * 2  # each clone is its own activity: attempt 1 of each
+    assert cleanups == [("own", "/clone/1")]
+
+
+async def test_cancel_twice_during_a_hung_clone(monkeypatch, server):
+    async with _run(server, monkeypatch, [clone_by_attempt("hang"), cache_ok]) as (handle, _, _w):
+        await _until(lambda: attempts, "the first clone attempt")
+        await handle.cancel()
+        await asyncio.sleep(0.5)
+        await handle.cancel()
+        history = await _ends_cancelled(handle, within=ATTEMPT_BOUND + 3)
+
+    assert attempts == [(f"{QUEUE}-clone", 1)]
+    assert sum(e.HasField("activity_task_cancel_requested_event_attributes") for e in history.events) == 1
+
+
+async def test_cancel_then_the_clone_worker_stops(monkeypatch, server):
+    """A deploy stops the worker running the cancelled run's clone: no attempt on the new worker."""
+    async with _run(server, monkeypatch, [clone_by_attempt("hang", "ok"), cache_ok]) as (handle, workers, worker):
+        await _until(lambda: attempts, "the first clone attempt")
+        await handle.cancel()
+        await asyncio.sleep(0.5)
+        await workers[f"{QUEUE}-clone"].shutdown()  # cancels the attempt in flight, as SIGTERM does
+        workers[f"{QUEUE}-clone"] = worker(f"{QUEUE}-clone")  # the replacement task
+        asyncio.ensure_future(workers[f"{QUEUE}-clone"].run())
+        await _ends_cancelled(handle, within=ATTEMPT_BOUND + 3)
+
+    assert attempts == [(f"{QUEUE}-clone", 1)] and cleanups == []

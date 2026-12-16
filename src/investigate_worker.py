@@ -350,7 +350,6 @@ async def serve(stop: asyncio.Event) -> int:
         logger.info("Step 4: Attempting to connect to Temporal server...")
         logger.info(f"  Connection URL: {config['server_url']}")
         logger.info(f"  Namespace: {config['namespace']}")
-        logger.info(f"  Identity: {config['identity']}")
         
         connect = asyncio.ensure_future(Client.connect(
             config['server_url'],
