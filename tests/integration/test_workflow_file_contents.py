@@ -150,8 +150,10 @@ async def save_prompt_context_before_core10(context_dict: dict, prompt_content: 
 async def _run(activities=None):
     env = await WorkflowEnvironment.start_time_skipping(data_converter=pydantic_data_converter)
     async with env:
+        activities = activities or ACTIVITIES
         async with Worker(env.client, task_queue=QUEUE, workflows=[InvestigateSingleRepoWorkflow],
-                          activities=activities or ACTIVITIES):
+                          activities=activities), \
+                Worker(env.client, task_queue=f"{QUEUE}-clone", activities=activities):  # CORE-12 clone queue
             handle = await env.client.start_workflow(
                 InvestigateSingleRepoWorkflow.run,
                 {"repo_name": "demo", "repo_url": "https://github.com/example/demo", "force": True},

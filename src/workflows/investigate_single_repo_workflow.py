@@ -5,7 +5,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from pydantic import ValidationError
 from temporalio import workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ApplicationError
+from temporalio.exceptions import ActivityError, ApplicationError, TimeoutError, TimeoutType
 from datetime import timedelta, datetime
 from typing import Dict, Optional
 import logging
@@ -30,6 +30,7 @@ from activities.investigation_cache_activities import (
     save_investigation_metadata
 )
 from activities.dynamodb_health_check_activity import check_dynamodb_health
+from activities.clone_location import REPO_MISSING
 from investigator.core.analysis_results_collector import AnalysisResultsCollector
 from models import (
     AnalyzeWithClaudeInput, 
@@ -50,6 +51,42 @@ from models import (
 )
 
 logger = logging.getLogger(__name__)
+
+# CORE-12. The clone is on one worker's disk. Steps that read it run on the
+# queue only that worker polls (reported by the clone activity). Patch ids keep
+# runs started before this change on their recorded path.
+PIN_PATCH = "core-12-pin-repo-steps"        # pin the repo steps to the cloning worker
+RECLONE_PATCH = "core-12-reclone"           # clone again when the clone is gone
+COMMIT_PATCH = "core-12-commit-required"    # no commit: stop before any model call
+CLEANUP_PATCH = "core-12-cleanup-on-failure"  # a failed run removes its clone too
+COMMIT_CHECK_PATCH = "core-12-reclone-commit-checked"  # a re-clone must be at the run's commit
+OLD_HOLDER_PATCH = "core-12-old-holder-refused"  # a clone on an older worker: stop, do not run unpinned
+def clone_task_queue(task_queue: str) -> str:
+    """The queue for clones, polled only by workers that also poll a queue of their own."""
+    return f"{task_queue}-clone"
+
+
+# A live worker takes a task from its own queue at once (its queue has its own
+# slots and only short file steps). No start in this time: that worker is gone.
+PINNED_START_TIMEOUT = timedelta(seconds=30)
+# Clone-queue tasks wait for a free new worker, not a gone one: longer. Only
+# when no new worker takes the clone at all does the run clone on the shared queue.
+CLONE_QUEUE_START_TIMEOUT = timedelta(minutes=2)
+MAX_CLONES = 3  # the first clone and two more
+
+
+def _clone_unreachable(error: ActivityError, pinned: bool) -> Optional[str]:
+    """Why a step could not reach the clone, or None when it failed for another reason."""
+    cause = error.cause
+    if isinstance(cause, TimeoutError) and cause.type == TimeoutType.SCHEDULE_TO_START:
+        return "the worker that holds the clone did not take the step"
+    if pinned and isinstance(cause, TimeoutError) and cause.type == TimeoutType.START_TO_CLOSE:
+        # The holder stopped during the step's last attempt (earlier attempts
+        # retry on its queue and end in a schedule-to-start timeout instead).
+        return "the worker that holds the clone stopped during the step, or the step ran past its time limit"
+    if isinstance(cause, ApplicationError) and cause.type == REPO_MISSING:
+        return "the worker that took the step has no clone"
+    return None
 
 
 def _step_failed(message: str, error_type: str, *, permanent: bool = False) -> ApplicationError:
@@ -83,6 +120,13 @@ class InvestigateSingleRepoWorkflow:
         self._current_step = 0
         self._total_steps = 8  # health_check, clone, cache, structure, prompts, deps, analyze, write
         self._step_name = "initialized"
+        # Where the clone is: path on disk, and the queue of the worker holding it
+        # (None: not pinned, any worker, as before CORE-12).
+        self._repo_url = None
+        self._repo_path = None
+        self._temp_dir = None
+        self._repo_queue = None
+        self._clones = 0
 
     @workflow.query
     def get_progress(self) -> dict:
@@ -128,16 +172,22 @@ class InvestigateSingleRepoWorkflow:
         
         logger.info(f"DynamoDB health check passed: {health_check_result.get('message')}")
 
-    async def _clone_repository(self, repo_url: str, repo_name: str) -> CloneRepositoryResult:
+    async def _clone_repository(self, repo_url: str, repo_name: str, commit: Optional[str] = None,
+                                reclone: bool = False) -> CloneRepositoryResult:
+        """Clone; with commit (a re-clone after the run read it), only at that commit.
+
+        Every re-clone goes to the clone queue: only workers with this code
+        poll it, and only they can check out a given commit. If none takes it
+        and the run already knows its commit, the run stops: an older worker
+        would clone the newest commit and the run would mix two.
+        """
         """Clone the repository and return clone results."""
         self._current_step = 2
         self._step_name = "cloning"
         self._status = "cloning"
         self._last_heartbeat = workflow.now()
         
-        clone_result = await workflow.execute_activity(
-            clone_repository_activity,
-            args=[repo_url, repo_name],
+        clone_options = dict(
             start_to_close_timeout=timedelta(minutes=10),  # Increased from 3min; large repos (react, nextjs) need more time
             retry_policy=RetryPolicy(
                 maximum_attempts=3,
@@ -146,14 +196,92 @@ class InvestigateSingleRepoWorkflow:
                 backoff_coefficient=2.0,
             ),
         )
-        
+        clone_result = None
+        if reclone or workflow.patched(PIN_PATCH):
+            # Only workers with this change poll the clone queue, so in a mixed
+            # fleet the clone lands on one that reports its own queue.
+            try:
+                clone_result = await workflow.execute_activity(
+                    clone_repository_activity, args=[repo_url, repo_name] + ([commit] if commit else []),
+                    task_queue=clone_task_queue(workflow.info().task_queue),
+                    schedule_to_start_timeout=CLONE_QUEUE_START_TIMEOUT, **clone_options)
+            except ActivityError as e:
+                if not (isinstance(e.cause, TimeoutError) and e.cause.type == TimeoutType.SCHEDULE_TO_START):
+                    raise
+                if commit:
+                    raise _step_failed(
+                        f"Stopped: no worker with this version took the new clone of {repo_name} in "
+                        f"{CLONE_QUEUE_START_TIMEOUT}; the run read commit {commit} and an older worker would "
+                        "clone a different one. No more model calls are made", "CloneUnavailable") from e
+                # No commit read yet, so any worker's clone is the run's commit. An older worker may take it: two arguments (no commit), maybe not pinned.
+                workflow.logger.warning("No worker took the clone from the clone queue; cloning on the shared queue")
+        if clone_result is None:
+            clone_result = await workflow.execute_activity(
+                clone_repository_activity, args=[repo_url, repo_name], **clone_options)
+            if ((reclone or workflow.patched(PIN_PATCH)) and not clone_result.get("worker_task_queue")
+                    and workflow.patched(OLD_HOLDER_PATCH)):
+                # An older worker took it. Its steps could not be pinned, and an older worker
+                # without the clone reads nothing (no RepoMissing check there): stop instead.
+                await self._remove_clone_quietly(clone_result["repo_path"], clone_result["temp_dir"])
+                raise _step_failed(
+                    f"Stopped before any model call: only an older worker took the clone of {repo_name}; "
+                    "its steps cannot be kept on that worker. Run it again once the workers are upgraded",
+                    "CloneUnavailable")
+
+        self._clones += 1
+        if commit and workflow.patched(COMMIT_CHECK_PATCH) and clone_result.get("head") != commit:
+            # Belt and braces: a step must never read a commit other than the run's.
+            raise _step_failed(f"Stopped: the new clone of {repo_name} is at {clone_result.get('head')}, not at "
+                               f"the run's commit {commit}; no more model calls are made", "CloneWrongCommit",
+                               permanent=True)
         # Convert dict result to Pydantic model
         return CloneRepositoryResult(
             repo_path=clone_result["repo_path"],
             temp_dir=clone_result["temp_dir"],
             status=clone_result.get("status", "success"),
-            message=clone_result.get("message")
+            message=clone_result.get("message"),
+            worker_task_queue=clone_result.get("worker_task_queue")
         )
+
+    def _use_clone(self, clone: CloneRepositoryResult) -> None:
+        # Pinned whenever the clone reports its holder's queue. A clone made by
+        # an older worker (a run started before this change) reports none.
+        self._repo_path = clone.repo_path
+        self._temp_dir = clone.temp_dir
+        self._repo_queue = clone.worker_task_queue
+
+    def _repo_step_options(self) -> dict:
+        if not self._repo_queue:
+            return {}
+        return {"task_queue": self._repo_queue, "schedule_to_start_timeout": PINNED_START_TIMEOUT}
+
+    async def _repo_activity(self, activity_fn, make_args, **options):
+        """Run a step that reads the clone, on the worker that holds it.
+
+        make_args(repo_path, temp_dir) builds the arguments, so a step retried
+        after a new clone gets the new path. When the clone cannot be reached
+        (its worker is gone, or the step reached a worker without it), clone
+        again on any worker and pin to that one, up to MAX_CLONES clones; then
+        fail the run with a clear message instead of running the model on
+        empty input.
+        """
+        while True:
+            try:
+                return await workflow.execute_activity(
+                    activity_fn, args=make_args(self._repo_path, self._temp_dir),
+                    **options, **self._repo_step_options())
+            except ActivityError as e:
+                reason = _clone_unreachable(e, pinned=bool(self._repo_queue))
+                if reason is None:
+                    raise
+                if self._clones >= MAX_CLONES or not workflow.patched(RECLONE_PATCH):
+                    raise _step_failed(
+                        f"Stopped: the clone of {self._repo_name} cannot be reached ({reason}) "
+                        f"after {self._clones} clone(s); no more model calls are made", "CloneUnavailable") from e
+                workflow.logger.warning(f"Cloning {self._repo_name} again: {reason}")
+                # The commit the run already read, once known: later steps read the same files.
+                self._use_clone(await self._clone_repository(self._repo_url, self._repo_name, self._latest_commit,
+                                                             reclone=True))
 
     async def _check_cache(self, repo_name: str, repo_url: str, repo_path: str, prompt_versions: Optional[Dict[str, str]] = None) -> Dict:
         """Check if repository needs investigation using DynamoDB cache."""
@@ -178,9 +306,12 @@ class InvestigateSingleRepoWorkflow:
             prompt_versions=prompt_versions
         )
         
-        cache_check_result = await workflow.execute_activity(
+        def make_args(path, _temp_dir):
+            return [cache_check_input.model_copy(update={"repo_path": path})]
+
+        cache_check_result = await self._repo_activity(
             check_if_repo_needs_investigation,
-            args=[cache_check_input],
+            make_args,
             start_to_close_timeout=timedelta(minutes=2),
             retry_policy=RetryPolicy(
                 maximum_attempts=2,
@@ -202,9 +333,9 @@ class InvestigateSingleRepoWorkflow:
         self._status = "analyzing_structure"
         self._last_heartbeat = workflow.now()
         
-        structure_result = await workflow.execute_activity(
+        structure_result = await self._repo_activity(
             analyze_repository_structure_activity,
-            args=[repo_path],
+            lambda path, _temp_dir: [path],
             start_to_close_timeout=timedelta(minutes=5),
             retry_policy=RetryPolicy(
                 maximum_attempts=2,
@@ -252,9 +383,9 @@ class InvestigateSingleRepoWorkflow:
         logger.info(f"Reading and caching dependencies for repository at: {repo_path}")
         
         # Read and format dependencies
-        deps_data = await workflow.execute_activity(
+        deps_data = await self._repo_activity(
             read_dependencies_activity,
-            args=[repo_path],
+            lambda path, _temp_dir: [path],
             start_to_close_timeout=timedelta(minutes=2),
             retry_policy=RetryPolicy(
                 maximum_attempts=2,
@@ -379,14 +510,16 @@ class InvestigateSingleRepoWorkflow:
             # The clone path, not file text: the activity reads the files, so
             # their text never enters workflow history. In context_dict (not a
             # fifth argument) so an older worker's activity still accepts it.
-            if repo_path:
-                context_dict["repo_path"] = repo_path
+            def make_args(path, _temp_dir, context_dict=context_dict, prompt_content=prompt_content):
+                if repo_path:  # the clone path (after a new clone, the new one)
+                    context_dict = {**context_dict, "repo_path": path}
+                return [context_dict, prompt_content, repo_structure, deps_formatted_content]
 
             # Save prompt data to DynamoDB using PromptContext
             logger.info(f"Saving prompt data for step: {step_name}")
-            save_result = await workflow.execute_activity(
+            save_result = await self._repo_activity(
                 save_prompt_context_activity,
-                args=[context_dict, prompt_content, repo_structure, deps_formatted_content],
+                make_args,
                 start_to_close_timeout=timedelta(minutes=2),
                 retry_policy=RetryPolicy(
                     maximum_attempts=2,
@@ -517,9 +650,9 @@ class InvestigateSingleRepoWorkflow:
         self._status = "writing_results"
         self._last_heartbeat = workflow.now()
         
-        write_result = await workflow.execute_activity(
+        write_result = await self._repo_activity(
             write_analysis_result_activity,
-            args=[temp_dir, repo_path, final_analysis],
+            lambda path, temp: [temp, path, final_analysis],
             start_to_close_timeout=timedelta(minutes=5),
             retry_policy=RetryPolicy(
                 maximum_attempts=2,
@@ -697,10 +830,34 @@ class InvestigateSingleRepoWorkflow:
         await self._perform_health_check()
         
         # Step 1: Clone the repository
+        self._repo_url = repo_url
         clone_result = await self._clone_repository(repo_url, repo_name)
-        repo_path = clone_result.repo_path
-        temp_dir = clone_result.temp_dir
-        
+        self._use_clone(clone_result)
+        try:
+            return await self._investigate_clone(repo_name, repo_url, repo_type, force, config_overrides,
+                                                 clone_result.repo_path)
+        except Exception:
+            # A failed or cancelled run (CommitUnknown, CloneUnavailable, a failed step; a cancel
+            # arrives as the running step's ActivityError) removes its clone too. A terminated
+            # run runs no more code: it cannot.
+            if workflow.patched(CLEANUP_PATCH):
+                await self._remove_clone_quietly()
+            raise
+
+    async def _remove_clone_quietly(self, repo_path: Optional[str] = None, temp_dir: Optional[str] = None) -> None:
+        """Remove the run's clone on its holder, or the given unpinned clone on the shared queue."""
+        options = {} if repo_path else self._repo_step_options()
+        try:
+            await workflow.execute_activity(
+                cleanup_repository_activity, args=[repo_path or self._repo_path, temp_dir or self._temp_dir],
+                start_to_close_timeout=timedelta(minutes=2), retry_policy=RetryPolicy(maximum_attempts=1),
+                **options)
+        except Exception as e:  # the holder may be gone, with its disk
+            workflow.logger.warning(f"Could not remove the clone of {self._repo_name}: {e}")
+
+    async def _investigate_clone(self, repo_name: str, repo_url: str, repo_type: str, force: bool,
+                                 config_overrides: ConfigOverrides, repo_path: str) -> InvestigateSingleRepoResult:
+        """The steps after the clone (the rest of run before CORE-12)."""
         # Step 1.5: Get prompts configuration early to extract prompt versions for cache comparison
         logger.info(f"🔍 WORKFLOW: Loading prompts configuration early for cache comparison")
         early_prompts_result = await self._get_prompts_config(repo_path, repo_type, repo_url)
@@ -711,6 +868,10 @@ class InvestigateSingleRepoWorkflow:
         # Skip cache check if force is True
         cache_check_result = await self._check_cache(repo_name, repo_url, repo_path, prompt_versions)
         latest_commit = cache_check_result.latest_commit
+        if latest_commit is None and workflow.patched(COMMIT_PATCH):
+            # The result needs a commit: without one the run failed only after every model call.
+            raise _step_failed(f"Stopped before any model call: could not read the latest commit of the "
+                               f"clone of {repo_name} ({cache_check_result.reason})", "CommitUnknown")
         branch_name = cache_check_result.branch_name
         self._latest_commit = latest_commit  # Store for prompt-level caching
         
@@ -735,8 +896,9 @@ class InvestigateSingleRepoWorkflow:
                 logger.info(f"Cleaning up cloned repository for skipped repo {repo_name}")
                 cleanup_result = await workflow.execute_activity(
                     cleanup_repository_activity,
-                    args=[repo_path, temp_dir],
+                    args=[self._repo_path, self._temp_dir],
                     start_to_close_timeout=timedelta(minutes=2),
+                    **self._repo_step_options(),  # on the worker that holds the clone
                     retry_policy=RetryPolicy(
                         maximum_attempts=1,  # Don't retry cleanup failures
                         initial_interval=timedelta(seconds=1),
@@ -766,11 +928,11 @@ class InvestigateSingleRepoWorkflow:
         logger.info(f"🎯 FINAL DECISION: Repository {repo_name} will be INVESTIGATED")
         
         # Step 3: Analyze repository structure
-        structure_result = await self._analyze_repository_structure(repo_path)
+        structure_result = await self._analyze_repository_structure(self._repo_path)
         repo_structure = structure_result["repo_structure"]
         
         # Step 3.5: Read and cache dependencies
-        deps_result = await self._read_and_cache_dependencies(repo_path)
+        deps_result = await self._read_and_cache_dependencies(self._repo_path)
         deps_reference_key = deps_result.get("deps_reference_key")
         deps_formatted_content = deps_result.get("formatted_content")
         
@@ -781,7 +943,7 @@ class InvestigateSingleRepoWorkflow:
         processing_order = prompts_result.processing_order
         
         # Step 5: Process each analysis step as separate activities
-        analysis_result = await self._process_analysis_steps(processing_order, prompts_dir, repo_structure, config_overrides, deps_formatted_content, prompts_result.base_prompts_config, repo_path)
+        analysis_result = await self._process_analysis_steps(processing_order, prompts_dir, repo_structure, config_overrides, deps_formatted_content, prompts_result.base_prompts_config, self._repo_path)
         step_results = analysis_result.step_results
         all_results = analysis_result.all_results
         
@@ -791,7 +953,7 @@ class InvestigateSingleRepoWorkflow:
         final_analysis = results_collector_final.generate_final_analysis(all_results)
         
         # Step 7: Write final analysis to file
-        write_result = await self._write_analysis_results(temp_dir, repo_path, final_analysis)
+        write_result = await self._write_analysis_results(self._temp_dir, self._repo_path, final_analysis)
         arch_file_path = write_result.arch_file_path
         
         investigation_result = InvestigationResult(
@@ -860,8 +1022,9 @@ class InvestigateSingleRepoWorkflow:
             logger.info(f"Cleaning up cloned repository for {repo_name}")
             cleanup_result = await workflow.execute_activity(
                 cleanup_repository_activity,
-                args=[repo_path, temp_dir],
+                args=[self._repo_path, self._temp_dir],
                 start_to_close_timeout=timedelta(minutes=2),
+                **self._repo_step_options(),  # on the worker that holds the clone
                 retry_policy=RetryPolicy(
                     maximum_attempts=1,  # Don't retry cleanup failures
                     initial_interval=timedelta(seconds=1),

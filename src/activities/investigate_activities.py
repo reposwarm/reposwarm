@@ -10,6 +10,8 @@ from typing import Optional
 # Import Pydantic models for type safety
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from models import AnalyzeWithClaudeInput, AnalyzeWithClaudeOutput, PromptContextDict
+from activities import clone_location
+from activities.clone_location import require_clone
 
 # Add parent directory to path to import investigator
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -924,7 +926,11 @@ async def save_prompt_context_activity(context_dict: dict,
         Updated context dictionary with data reference key
     """
     activity.logger.info(f"Saving prompt data for step: {context_dict.get('step_name')}")
-    
+    # No repo_path: a run scheduled before CORE-10 (tree only). With one, the
+    # clone must be here, or the model would get the bare repo name.
+    if 'repo_path' in context_dict:
+        require_clone(context_dict.get('repo_path'))
+
     try:
         # Import here to avoid workflow sandbox issues
         sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -1191,9 +1197,12 @@ async def analyze_with_claude_context(input_params: AnalyzeWithClaudeInput) -> A
         
         # Perform the analysis
         activity.logger.info("Calling Claude API for analysis")
-        result = claude_analyzer.analyze_with_context(
-            prompt_content, 
-            repo_structure, 
+        # A worker thread, not the event loop: a model call takes up to minutes,
+        # and this process must keep taking its own queue's steps meanwhile (CORE-12).
+        result = await asyncio.to_thread(
+            claude_analyzer.analyze_with_context,
+            prompt_content,
+            repo_structure,
             context_to_use,
             config_overrides=config_overrides
         )
@@ -1271,17 +1280,61 @@ async def analyze_with_claude_context(input_params: AnalyzeWithClaudeInput) -> A
 
 
 @activity.defn
-async def clone_repository_activity(repo_url: str, repo_name: str) -> dict:
+async def clone_repository_activity(repo_url: str, repo_name: str, commit: Optional[str] = None) -> dict:
     """
     Activity to clone a repository and return basic info.
     
     Args:
         repo_url: Repository URL to clone
         repo_name: Name of the repository
+        commit: Check out this commit after the clone. A run that clones again
+            mid-run passes the commit it already read, so later steps read
+            the same files (CORE-12). Only sent on the clone queue, which
+            only workers with this parameter poll.
         
     Returns:
         Dictionary with clone results including temp_dir and repo_path
     """
+    # A worker thread: a clone can take minutes, and this process must keep
+    # taking the steps of its own queue meanwhile (they wait at most 30 s).
+    result = await asyncio.to_thread(_clone_repository_sync, repo_url, repo_name)
+    if commit:
+        await asyncio.to_thread(_checkout_commit, repo_url, result["repo_path"], commit)
+    # The commit the clone is at: the workflow checks a re-clone against the run's commit.
+    head = await asyncio.to_thread(subprocess.run, ["git", "-C", result["repo_path"], "rev-parse", "HEAD"],
+                                   capture_output=True, text=True)
+    if head.returncode == 0:
+        result["head"] = head.stdout.strip()
+    # The queue only this process polls: the workflow runs the steps that
+    # read the clone there (CORE-12). Absent when this process polls none.
+    if clone_location.WORKER_TASK_QUEUE:
+        result["worker_task_queue"] = clone_location.WORKER_TASK_QUEUE
+    return result
+
+
+def _checkout_commit(repo_url: str, repo_path: str, commit: str) -> None:
+    """Detach the clone at commit; fetch it first if the clone lacks it. Fails the clone if it is gone."""
+    import logging
+    import re
+    from investigator.core.git_manager import GitRepositoryManager
+    if not re.fullmatch(r"[0-9a-f]{7,64}", commit):
+        raise _non_retryable(f"Not a commit id: {commit!r}")
+    checkout = ["git", "-C", repo_path, "checkout", "-q", "--detach", commit]
+    if subprocess.run(checkout, capture_output=True).returncode == 0:
+        return
+    env = {**os.environ, **(GitRepositoryManager(logging.getLogger(__name__))._git_auth_env(repo_url) or {})}
+    subprocess.run(["git", "-C", repo_path, "fetch", "-q", "--depth", "1", "origin", commit],
+                   capture_output=True, env=env)
+    if subprocess.run(checkout, capture_output=True).returncode != 0:
+        raise _non_retryable(f"Commit {commit} of {repo_name_for_log(repo_url)} is no longer in the repository; "
+                             "the run cannot read the same files again")
+
+
+def repo_name_for_log(repo_url: str) -> str:
+    return repo_url.rstrip("/").rsplit("/", 1)[-1]
+
+
+def _clone_repository_sync(repo_url: str, repo_name: str) -> dict:
     activity.logger.info(f"Cloning repository: {repo_name}")
     
     try:
@@ -1523,7 +1576,8 @@ async def analyze_repository_structure_activity(repo_path: str) -> dict:
         Dictionary with structure analysis results
     """
     activity.logger.info(f"Analyzing repository structure: {repo_path}")
-    
+    require_clone(repo_path)
+
     try:
         # Import here to avoid workflow sandbox issues
         import sys
@@ -1790,7 +1844,8 @@ async def write_analysis_result_activity(temp_dir: str, repo_path: str, final_an
         Dictionary with write results
     """
     activity.logger.info("Writing final analysis to file")
-    
+    require_clone(repo_path)
+
     try:
         # Import here to avoid workflow sandbox issues
         import sys
@@ -1838,7 +1893,8 @@ async def read_dependencies_activity(repo_path: str) -> dict:
         Dictionary with formatted dependency content ready for prompt inclusion
     """
     activity.logger.info(f"Reading dependency files from: {repo_path}")
-    
+    require_clone(repo_path)
+
     try:
         import os
         import glob

@@ -117,7 +117,45 @@ except ImportError as e:
     logger.error(f"  ✗ Failed to import DynamoDB health check activities: {e}")
     raise
 
+from activities import clone_location
+
 logger.info("All imports successful!")
+
+# The steps that read the clone. They are also polled on the shared queue, for
+# runs that are not pinned (started before CORE-12, or cloned by an older worker).
+REPO_ACTIVITIES = [
+    check_if_repo_needs_investigation,
+    analyze_repository_structure_activity,
+    read_dependencies_activity,
+    save_prompt_context_activity,
+    write_analysis_result_activity,
+    cleanup_repository_activity,
+]
+
+
+def worker_task_queue(task_queue: str) -> str:
+    """A queue only this process polls. Random, not the identity: TEMPORAL_IDENTITY
+    is the same in every container of the image."""
+    import uuid
+    return f"{task_queue}-worker-{uuid.uuid4().hex}"
+
+
+def build_workers(client, task_queue: str, activities: list, repo_activities: list = REPO_ACTIVITIES) -> list:
+    """The shared-queue worker, the clone-queue worker, and the worker for this process's own queue.
+
+    A clone lives on this process's disk; the clone activity reports the own
+    queue and the workflow runs that run's clone-reading steps there (CORE-12).
+    """
+    from workflows.investigate_single_repo_workflow import clone_task_queue
+    own_queue = worker_task_queue(task_queue)
+    clone_location.WORKER_TASK_QUEUE = own_queue
+    logger.info(f"  Own task queue (steps that read this worker's clones): {own_queue}")
+    return [
+        Worker(client, task_queue=task_queue,
+               workflows=[InvestigateReposWorkflow, InvestigateSingleRepoWorkflow], activities=activities),
+        Worker(client, task_queue=clone_task_queue(task_queue), activities=[clone_repository_activity]),
+        Worker(client, task_queue=own_queue, activities=repo_activities),
+    ]
 
 # Health check file for ECS
 HEALTH_FILE = Path("/tmp/worker_health")
@@ -254,13 +292,8 @@ async def main():
         ]
         logger.info(f"  Activities: {[a.__name__ for a in all_activities]}")
         
-        worker = Worker(
-            client,
-            task_queue=config['task_queue'],
-            workflows=[InvestigateReposWorkflow, InvestigateSingleRepoWorkflow],
-            activities=all_activities,
-        )
-        logger.info("✓ Worker instance created successfully!")
+        workers = build_workers(client, config['task_queue'], all_activities)
+        logger.info("✓ Worker instances created successfully!")
         
         logger.info("Step 6: Starting worker run loop...")
         logger.info("=" * 60)
@@ -269,7 +302,8 @@ async def main():
         logger.info("Waiting for workflows...")
         logger.info("=" * 60)
         
-        await worker.run()
+        # Both, or neither: if one stops with an error the process exits.
+        await asyncio.gather(*(w.run() for w in workers))
         
     except ImportError as e:
         logger.error(f"Import error - missing dependency: {str(e)}", exc_info=True)

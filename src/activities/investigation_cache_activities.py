@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from temporalio import activity
 
 from .investigation_cache import InvestigationCache
+from .clone_location import require_clone
 from models.investigation import RepositoryState
 from models.activities import CacheCheckInput, CacheCheckOutput, SaveMetadataInput, SaveMetadataOutput
 
@@ -42,7 +43,10 @@ async def check_if_repo_needs_investigation(
             activity.logger.debug(f"      - {name}: v{version}")
     else:
         activity.logger.warning(f"   ⚠️  NO PROMPT VERSIONS provided to activity")
-    
+    # A missing clone is not a storage error: without it there is no commit
+    # (latest_commit None), and the run would fail only after every model call.
+    require_clone(input_params.repo_path)
+
     try:
         # Get current repository state
         activity.logger.info(f"📊 Getting current repository state from {input_params.repo_path}")

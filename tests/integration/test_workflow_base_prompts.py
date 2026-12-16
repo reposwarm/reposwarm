@@ -144,8 +144,10 @@ async def run_workflow(prompts_activity, retrieve_activity=retrieve, timeout=60)
     written.clear()
     env = await WorkflowEnvironment.start_time_skipping(data_converter=pydantic_data_converter)
     async with env:
+        activities = [*STUBS, prompts_activity, retrieve_activity]
         async with Worker(env.client, task_queue=QUEUE, workflows=[InvestigateSingleRepoWorkflow],
-                          activities=[*STUBS, prompts_activity, retrieve_activity]):
+                          activities=activities), \
+                Worker(env.client, task_queue=f"{QUEUE}-clone", activities=activities):  # CORE-12 clone queue
             handle = await env.client.start_workflow(
                 InvestigateSingleRepoWorkflow.run,
                 {"repo_name": "demo", "repo_url": "https://github.com/example/demo", "force": True},
