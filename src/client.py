@@ -112,8 +112,8 @@ async def run_investigate_single_repo_workflow(client: Client, repo_identifier: 
     else:
         # Repository name provided - look it up in repos.json
         try:
-            from activities.investigate_activities import read_repos_config
-            repos_data = await read_repos_config()
+            from activities.investigate_activities import _read_repos_file
+            repos_data = _read_repos_file()
             
             if "error" in repos_data:
                 logger.error(f"Failed to read repos.json: {repos_data['error']}")

@@ -8,6 +8,7 @@ architecture hub storage, similar to how Harvester uses S3.
 import os
 import json
 import logging
+import time
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -199,6 +200,31 @@ class DynamoDBClient:
             logger.error(f"Error reading from DynamoDB: {e}")
             raise
     
+    def list_registered_repos(self, deadline: Optional[float] = None) -> List[Dict[str, Any]]:
+        """The rows reposwarm-api keeps for its repo list: analysis_timestamp 0.
+
+        Only repository_name, url and enabled come back (a projection: the scan
+        still reads, and is billed for, every item in the table; the filter and
+        projection only cut what is sent). Which rows the daily run may start is
+        decided by the caller. deadline: time.monotonic() value; past it, the next
+        page is not read and TimeoutError is raised.
+        """
+        kwargs: Dict[str, Any] = {
+            'FilterExpression': Attr('analysis_timestamp').eq(0),
+            'ProjectionExpression': '#n, #u, #e',
+            'ExpressionAttributeNames': {'#n': 'repository_name', '#u': 'url', '#e': 'enabled'},
+        }
+        rows: List[Dict[str, Any]] = []
+        while True:
+            if deadline is not None and time.monotonic() > deadline:
+                raise TimeoutError("the table scan passed its time budget")
+            response = self.table.scan(**kwargs)
+            rows.extend(response.get('Items', []))
+            # An empty page can still have a next one (the filter runs after the read).
+            if not response.get('LastEvaluatedKey'):
+                return rows
+            kwargs['ExclusiveStartKey'] = response['LastEvaluatedKey']
+
     def get_latest_analysis(self, 
                            repository_name: str,
                            analysis_type: Optional[str] = None) -> Optional[Dict[str, Any]]:

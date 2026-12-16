@@ -70,6 +70,16 @@ async def test_clone_at_another_head_is_removed(source, root):
     assert result["head"] == commit and left(root) == []
 
 
+async def test_each_failed_clone_of_a_missing_repo_leaves_no_dir(tmp_path, root):
+    """R5-5: a missing repo fails every attempt (the activity retries 3 times); real git, no fakes."""
+    missing = str(tmp_path / "no-such-repo")
+    for _ in range(3):
+        with pytest.raises(Exception, match="Failed to clone repository"):
+            await ia.clone_repository_activity(missing, "no-such-repo")
+
+    assert left(root) == []
+
+
 async def test_clone_that_fails_midway_removes_what_it_wrote(source, root, monkeypatch):
     def half_clone(self, url, target):
         os.makedirs(os.path.join(target, ".git"))
