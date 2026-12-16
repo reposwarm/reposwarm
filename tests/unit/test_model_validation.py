@@ -362,3 +362,29 @@ class TestActivityDoesNotSaveTruncated:
         assert "stop" in str(err.value)
         cache.save_prompt_result.assert_not_called()
 
+
+
+class TestMissingApiKeyFailsFast:
+    """No ANTHROPIC_API_KEY and no Bedrock: a retry reads the same env, so no retry (CORE-11)."""
+
+    async def test_missing_key_is_non_retryable(self, monkeypatch):
+        for name in ("ANTHROPIC_API_KEY", "CLAUDE_PROVIDER", "CLAUDE_CODE_USE_BEDROCK"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("PROMPT_CONTEXT_STORAGE", "file")
+        context = MagicMock()
+        context.get_prompt_and_context.return_value = {
+            "prompt_content": "p {repo_structure}", "repo_structure": "s", "context": "",
+        }
+        request = AnalyzeWithClaudeInput(
+            context_dict=PromptContextDict(repo_name="demo", step_name="hl_overview"),
+            config_overrides=ClaudeConfigOverrides(force_section="__all__"),
+            latest_commit="abcdef1234567",
+        )
+        with patch("activities.investigation_cache.InvestigationCache"), \
+             patch("utils.prompt_context.create_prompt_context_manager"), \
+             patch("utils.prompt_context.create_prompt_context_from_dict", return_value=context):
+            with pytest.raises(ApplicationError) as err:
+                await ActivityEnvironment().run(acts.analyze_with_claude_context, request)
+
+        assert err.value.non_retryable
+        assert "Claude API key not configured" in str(err.value)

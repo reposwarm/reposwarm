@@ -7,7 +7,7 @@ ensuring consistent data structures across the workflow system.
 
 from typing import Optional, Dict, Any, List
 from pydantic import BaseModel, Field, validator, HttpUrl, ConfigDict
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 class ConfigOverrides(BaseModel):
@@ -138,7 +138,7 @@ class InvestigateSingleRepoResult(BaseModel):
     analysis_steps: int = Field(default=0, ge=0, description="Number of analysis steps completed")
     prompt_versions: Dict[str, str] = Field(default_factory=dict, description="Versions of prompts used")
     latest_commit: str = Field(..., description="Commit SHA that was analyzed")
-    branch_name: str = Field(..., description="Branch that was analyzed")
+    branch_name: Optional[str] = Field(None, description="Branch that was analyzed; None = default branch")
     cached: bool = Field(default=False, description="Whether result was from cache")
     reason: Optional[str] = Field(None, description="Reason for the result")
     arch_file_content: Optional[str] = Field(None, description="Content of the architecture file")
@@ -147,6 +147,13 @@ class InvestigateSingleRepoResult(BaseModel):
     cleanup: Optional[Dict[str, Any]] = Field(None, description="Cleanup operation result")
     last_investigation_timestamp: Optional[str] = Field(None, description="Timestamp of last investigation")
     message: str = Field(..., description="Human-readable message about the result")
+    
+    @validator('last_investigation_timestamp', pre=True)
+    def timestamp_to_iso(cls, v):
+        """The saved row holds Unix seconds (a number): give an ISO date; 0 = unknown."""
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return datetime.fromtimestamp(v, tz=timezone.utc).isoformat() if v > 0 else None
+        return v
     
     @validator('status')
     def validate_status(cls, v):
@@ -166,7 +173,7 @@ class InvestigationResult(BaseModel):
     repo_name: str = Field(..., description="Name of the repository")
     repo_url: str = Field(..., description="URL of the repository")
     latest_commit: str = Field(..., description="Latest commit SHA")
-    branch_name: str = Field(..., description="Branch name")
+    branch_name: Optional[str] = Field(None, description="Branch name; None = default branch")
     arch_file_content: str = Field(..., description="Content of the architecture file")
     architecture_hub: Optional[Dict[str, Any]] = Field(None, description="Architecture hub save result")
     metadata_saved: Optional[Dict[str, Any]] = Field(None, description="Metadata save result")
@@ -309,7 +316,7 @@ class RepositoryAnalysis(BaseModel):
     repo_url: str = Field(..., description="URL of the repository")
     repo_type: str = Field(..., description="Detected repository type")
     latest_commit: str = Field(..., description="Commit SHA that was analyzed")
-    branch_name: str = Field(..., description="Branch that was analyzed")
+    branch_name: Optional[str] = Field(None, description="Branch that was analyzed; None = default branch")
     analysis_timestamp: datetime = Field(..., description="When the analysis was performed")
     analysis_content: str = Field(..., description="The complete analysis content")
     summary: AnalysisSummary = Field(..., description="Summary of the analysis")

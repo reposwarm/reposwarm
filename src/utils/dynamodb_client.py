@@ -105,7 +105,7 @@ class DynamoDBClient:
                                    repository_name: str,
                                    repository_url: str,
                                    latest_commit: str,
-                                   branch_name: str,
+                                   branch_name: Optional[str],
                                    analysis_type: str = "investigation",
                                    analysis_data: Optional[Dict[str, Any]] = None,
                                    ttl_days: Optional[int] = 90) -> Dict[str, Any]:
@@ -135,10 +135,13 @@ class DynamoDBClient:
                 'analysis_timestamp': current_timestamp,
                 'analysis_type': analysis_type,
                 'latest_commit': latest_commit,
-                'branch_name': branch_name,
                 'created_at': datetime.now(timezone.utc).isoformat(),
                 'updated_at': datetime.now(timezone.utc).isoformat(),
             }
+            
+            # No branch = the default branch: leave the attribute out, not NULL/"".
+            if branch_name and branch_name.strip():
+                item['branch_name'] = branch_name.strip()
             
             # Add analysis data if provided
             if analysis_data:

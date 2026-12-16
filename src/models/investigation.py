@@ -10,6 +10,13 @@ from typing import Dict, Optional, Any
 from pydantic import BaseModel, Field, validator
 
 
+def blank_branch_to_none(v: Optional[str]) -> Optional[str]:
+    """None, "" or whitespace -> None (the repo's default branch); else stripped."""
+    if v is None or not v.strip():
+        return None
+    return v.strip()
+
+
 class PromptMetadata(BaseModel):
     """Metadata about prompts used in an investigation."""
     count: int = Field(..., ge=0, description="Number of prompts used")
@@ -27,8 +34,10 @@ class PromptMetadata(BaseModel):
 class InvestigationMetadata(BaseModel):
     """Complete investigation metadata stored in the cache."""
     latest_commit: Optional[str] = Field(None, description="SHA of the latest commit investigated")
-    branch_name: str = Field(..., description="Name of the branch investigated")
-    analysis_timestamp: float = Field(..., description="Unix timestamp of when the analysis was performed")
+    # None = the repo's default branch: the clone always takes the remote's
+    # default branch, and repo rows written by reposwarm-api carry no branch.
+    branch_name: Optional[str] = Field(None, description="Branch investigated; None = default branch")
+    analysis_timestamp: float = Field(0.0, description="Unix timestamp of when the analysis was performed; 0 = unknown")
     repository_name: Optional[str] = Field(None, description="Name of the repository")
     repository_url: Optional[str] = Field(None, description="URL of the repository")
     analysis_type: str = Field(default="investigation", description="Type of analysis performed")
@@ -44,10 +53,8 @@ class InvestigationMetadata(BaseModel):
     
     @validator('branch_name')
     def validate_branch_name(cls, v):
-        """Ensure branch name is a non-empty string."""
-        if not v or not v.strip():
-            raise ValueError("Branch name must be a non-empty string")
-        return v.strip()
+        """A missing, empty or blank branch means the default branch (None)."""
+        return blank_branch_to_none(v)
     
     @validator('analysis_timestamp')
     def validate_timestamp(cls, v):
