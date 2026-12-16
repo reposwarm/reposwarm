@@ -137,6 +137,34 @@ jobs:
           print("PID 1 is tini; no zombies")
           EOF
 
+      - name: Smoke-test the image (docker stop reaches the worker through tini)
+        env:
+          IMAGE: ghcr.io/reposwarm/worker:pr-${{ github.event.pull_request.number }}
+        run: |
+          # A "Temporal" that accepts the connection and never answers: the worker
+          # waits in its connect step, signal handlers in place, until stopped.
+          docker network create stopnet
+          docker run -d --rm --network stopnet --name silent-temporal "$IMAGE" python -c \
+            "import socket, time; s = socket.socket(); s.bind(('0.0.0.0', 7233)); s.listen(); time.sleep(600)"
+          docker run -d --network stopnet --name stop-test -e TEMPORAL_SERVER_URL=silent-temporal:7233 "$IMAGE"
+          for i in $(seq 1 60); do
+            docker logs stop-test 2>&1 | grep -q "Step 4" && break
+            sleep 1
+          done
+          docker logs stop-test 2>&1 | grep -q "Step 4" || { docker logs stop-test; exit 1; }
+          sleep 1
+          [ "$(docker inspect -f '{{.State.Running}}' stop-test)" = true ] || { docker logs stop-test; exit 1; }
+          start=$(date +%s%3N)
+          docker stop -t 20 stop-test
+          took=$(( $(date +%s%3N) - start ))
+          code=$(docker inspect -f '{{.State.ExitCode}}' stop-test)
+          docker logs stop-test 2>&1 | tail -5
+          echo "docker stop took ${took} ms, exit code ${code}"
+          docker rm stop-test
+          docker stop silent-temporal
+          [ "$code" = 0 ] || { echo "exit code ${code}, not 0"; exit 1; }
+          [ "$took" -lt 5000 ] || { echo "stop took ${took} ms; SIGTERM did not reach the worker"; exit 1; }
+
   docker:
     needs: [integration-tests, changes]
     runs-on: ubuntu-latest

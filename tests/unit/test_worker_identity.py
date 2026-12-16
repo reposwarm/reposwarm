@@ -7,6 +7,7 @@ in Temporal's worker list.
 """
 
 import os
+import re
 import sys
 import socket
 from unittest.mock import patch
@@ -134,7 +135,14 @@ class TestOneIdentityPerWorker:
     def test_empty_identity_counts_as_unset(self):
         with patch.dict(os.environ, {'TEMPORAL_IDENTITY': ''}):
             config = _get_temporal_config()
-        assert config['identity'] == f"investigate-worker-{socket.gethostname()}-{os.getpid()}"
+        assert re.fullmatch(rf"investigate-worker-{re.escape(socket.gethostname())}-{os.getpid()}-[0-9a-f]{{6}}",
+                            config['identity']), config['identity']
+
+    def test_same_hostname_and_pid_still_differ(self):
+        """Two containers can share a hostname and a PID (PID 7 under tini): the random suffix tells them apart."""
+        os.environ.pop('TEMPORAL_IDENTITY', None)
+        identities = {_get_temporal_config()['identity'] for _ in range(20)}
+        assert len(identities) == 20
 
 
 class TestImageInit:
@@ -148,11 +156,11 @@ class TestImageInit:
 
 
 class TestShutdownGrace:
-    """WORKER_SHUTDOWN_GRACE_SECONDS: a whole number in 0..90, else the default 30."""
+    """WORKER_SHUTDOWN_GRACE_SECONDS: a whole number in 0..50, else the default 30."""
 
     @pytest.mark.parametrize("raw, expected", [
-        (None, 30), ("", 30), ("  ", 30), ("12", 12), (" 12 ", 12), ("0", 0), ("90", 90),
-        ("-5", 0), ("91", 90), ("99999999999999999999", 90),
+        (None, 30), ("", 30), ("  ", 30), ("12", 12), (" 12 ", 12), ("0", 0), ("50", 50),
+        ("-5", 0), ("51", 50), ("90", 50), ("99999999999999999999", 50),
         ("abc", 30), ("1.5", 30), ("1e3", 30), ("30s", 30),
     ])
     def test_values(self, raw, expected):
@@ -164,8 +172,10 @@ class TestShutdownGrace:
                 os.environ.pop('WORKER_SHUTDOWN_GRACE_SECONDS', None)
             assert investigate_worker.shutdown_grace_seconds() == expected
 
-    def test_grace_and_report_time_fit_the_templates_stop_timeout(self):
+    def test_largest_grace_and_report_time_fit_the_templates_stop_timeout(self):
         _get_temporal_config()
         import investigate_worker
-        # ECS stopTimeout and the Helm terminationGracePeriodSeconds are 120 s.
-        assert investigate_worker.DEFAULT_SHUTDOWN_GRACE_SECONDS + investigate_worker.SHUTDOWN_REPORT_SECONDS < 120
+        # ECS stopTimeout and the Helm terminationGracePeriodSeconds are 120 s. A hung
+        # clone reports at grace + 65 s (measured 65.2 s); the report window is 70 s.
+        assert investigate_worker.MAX_SHUTDOWN_GRACE_SECONDS + investigate_worker.SHUTDOWN_REPORT_SECONDS <= 120
+        assert investigate_worker.DEFAULT_SHUTDOWN_GRACE_SECONDS <= investigate_worker.MAX_SHUTDOWN_GRACE_SECONDS

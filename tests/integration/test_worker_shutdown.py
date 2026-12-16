@@ -14,6 +14,7 @@ the events it wrote and the workflow histories.
 import asyncio
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -164,14 +165,15 @@ async def test_stop_signal_drains_and_hands_back_work(server, child, signum):
     await w.wait_polling()
     # Its own identity (main: investigate-worker for every container of the image).
     # The server lists a poller once its first poll arrives.
-    identity = f"investigate-worker-{socket.gethostname()}-{w.proc.pid}"
     seen = set()
     for _ in range(100):
         seen = await poller_identities(server.client)
         if seen:
             break
         await asyncio.sleep(0.1)
-    assert seen == {identity}
+    assert len(seen) == 1, seen
+    assert re.fullmatch(rf"investigate-worker-{re.escape(socket.gethostname())}-{w.proc.pid}-[0-9a-f]{{6}}",
+                        seen.pop())
     short = await start_probe(server.client, 1.5)  # ends inside the grace: finishes here
     long = await start_probe(server.client, 600)  # a call the grace cannot cover: handed back
     await w.wait_for(lambda: {e["wf"] for e in w.events("start")} == {short.id, long.id}, "both calls to start")

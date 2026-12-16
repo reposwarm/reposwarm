@@ -50,7 +50,7 @@ ENV GIT_COMMIT=${GIT_COMMIT}
 ENV TEMPORAL_SERVER_URL=localhost:7233
 ENV TEMPORAL_NAMESPACE=default
 ENV TEMPORAL_TASK_QUEUE=investigate-task-queue
-# No TEMPORAL_IDENTITY here: each worker defaults to investigate-worker-<hostname>-<pid>.
+# No TEMPORAL_IDENTITY here: each worker defaults to investigate-worker-<hostname>-<pid>-<random>.
 ENV LOCAL_TESTING=false
 
 # Ensure proper logging output
@@ -62,7 +62,7 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
     CMD python /app/src/health_check.py || exit 1
 
 # Run the worker under tini. On SIGTERM the worker stops polling and gives work
-# in flight WORKER_SHUTDOWN_GRACE_SECONDS (default 30, 0..90) before it exits.
+# in flight WORKER_SHUTDOWN_GRACE_SECONDS (default 30, 0..50) before it exits.
 WORKDIR /app/src
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["python", "-m", "investigate_worker"]

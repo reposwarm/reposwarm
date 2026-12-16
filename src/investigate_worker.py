@@ -146,10 +146,11 @@ def worker_task_queue(task_queue: str) -> str:
 # many seconds to finish, then it is cancelled and reported back as failed, so
 # Temporal retries it on another worker after its retry interval instead of
 # after the step's whole start-to-close timeout (up to 15 min). The templates
-# give a worker 120 s between SIGTERM and SIGKILL.
+# give a worker 120 s between SIGTERM and SIGKILL: grace + SHUTDOWN_REPORT_SECONDS
+# must fit in that, so the grace is capped at 50.
 SHUTDOWN_GRACE_ENV = "WORKER_SHUTDOWN_GRACE_SECONDS"
 DEFAULT_SHUTDOWN_GRACE_SECONDS = 30
-MAX_SHUTDOWN_GRACE_SECONDS = 90
+MAX_SHUTDOWN_GRACE_SECONDS = 50
 # After the grace, the time cancelled activities get to report before the
 # process exits anyway. A cancelled clone waits up to 65 s for its git thread
 # (CLONE_THREAD_WAIT_SECONDS + GIT_KILL_WAIT_SECONDS) before it reports.
@@ -265,11 +266,13 @@ def health_check_thread():
 
 def get_temporal_config():
     """Get Temporal configuration from environment variables."""
-    # One identity per process (hostname and PID), so each worker shows on its
-    # own in Temporal's poller list and the API's worker count. An operator's
-    # TEMPORAL_IDENTITY still wins; an empty one counts as unset.
+    # One identity per process, so each worker shows on its own in Temporal's
+    # poller list and the API's worker count. Hostname and PID can repeat across
+    # containers (same hostname, PID 7 under tini), hence the random suffix. An
+    # operator's TEMPORAL_IDENTITY still wins; an empty one counts as unset.
     import socket
-    default_identity = f"investigate-worker-{socket.gethostname()}-{os.getpid()}"
+    import uuid
+    default_identity = f"investigate-worker-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
     
     config = {
         'server_url': os.getenv('TEMPORAL_SERVER_URL', 'localhost:7233'),
