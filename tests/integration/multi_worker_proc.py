@@ -209,10 +209,15 @@ async def main():
         workers = [Worker(client, task_queue=QUEUE,
                           workflows=[InvestigateReposWorkflow, InvestigateSingleRepoWorkflow], activities=ACTIVITIES)]
     event("started", queues=[w.task_queue for w in workers])
-    # SIGTERM: a deploy stopping this container. Shut down cleanly, so a step in
-    # flight is handed back at once (SIGKILL is the crash case).
+    # SIGTERM: a deploy stopping this container (SIGKILL is the crash case).
     import signal
     stop = asyncio.Event()
+    if hasattr(investigate_worker, "run_until_stopped"):  # the worker's own stop path (CORE-15)
+        investigate_worker.install_stop_signals(stop)
+        code = await investigate_worker.run_until_stopped(workers, stop, investigate_worker.shutdown_grace_seconds())
+        event("stopped", code=code)
+        investigate_worker.exit_now(code)
+    # An older commit had no stop path: shut down cleanly here.
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
     runs = [asyncio.ensure_future(w.run()) for w in workers]
     await stop.wait()

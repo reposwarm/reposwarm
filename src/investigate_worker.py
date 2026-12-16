@@ -18,7 +18,9 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 import asyncio
 import logging
-from typing import Any
+import signal
+from datetime import timedelta
+from typing import Any, Optional
 from pathlib import Path
 import threading
 import time
@@ -140,21 +142,108 @@ def worker_task_queue(task_queue: str) -> str:
     return f"{task_queue}-worker-{uuid.uuid4().hex}"
 
 
-def build_workers(client, task_queue: str, activities: list, repo_activities: list = REPO_ACTIVITIES) -> list:
+# On SIGTERM/SIGINT the worker stops polling at once; work in flight gets this
+# many seconds to finish, then it is cancelled and reported back as failed, so
+# Temporal retries it on another worker after its retry interval instead of
+# after the step's whole start-to-close timeout (up to 15 min). The templates
+# give a worker 120 s between SIGTERM and SIGKILL: grace + SHUTDOWN_REPORT_SECONDS
+# must fit in that, so the grace is capped at 50.
+SHUTDOWN_GRACE_ENV = "WORKER_SHUTDOWN_GRACE_SECONDS"
+DEFAULT_SHUTDOWN_GRACE_SECONDS = 30
+MAX_SHUTDOWN_GRACE_SECONDS = 50
+# After the grace, the time cancelled activities get to report before the
+# process exits anyway. A cancelled clone waits up to 65 s for its git thread
+# (CLONE_THREAD_WAIT_SECONDS + GIT_KILL_WAIT_SECONDS) before it reports.
+SHUTDOWN_REPORT_SECONDS = 70
+
+
+def shutdown_grace_seconds() -> int:
+    """WORKER_SHUTDOWN_GRACE_SECONDS as a whole number in [0, MAX]; the default when unset or not a number."""
+    raw = os.getenv(SHUTDOWN_GRACE_ENV)
+    if raw is None or not raw.strip():
+        return DEFAULT_SHUTDOWN_GRACE_SECONDS
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        logger.warning(f"{SHUTDOWN_GRACE_ENV}={raw!r} is not a whole number of seconds; "
+                       f"using {DEFAULT_SHUTDOWN_GRACE_SECONDS}")
+        return DEFAULT_SHUTDOWN_GRACE_SECONDS
+    clamped = min(max(value, 0), MAX_SHUTDOWN_GRACE_SECONDS)
+    if clamped != value:
+        logger.warning(f"{SHUTDOWN_GRACE_ENV}={value} is outside 0..{MAX_SHUTDOWN_GRACE_SECONDS}; using {clamped}")
+    return clamped
+
+
+def install_stop_signals(stop: asyncio.Event) -> None:
+    """SIGTERM (a deploy, scale-in, stop-task) and SIGINT (Ctrl-C) set stop. A second signal is only logged."""
+    loop = asyncio.get_running_loop()
+
+    def on_signal(signum: int) -> None:
+        name = signal.Signals(signum).name
+        if stop.is_set():
+            logger.warning(f"{name} again: already stopping; work in flight keeps its grace time")
+            return
+        logger.info(f"{name}: stopping. No new work is taken; work in flight gets the shutdown grace")
+        stop.set()
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(signum, on_signal, signum)
+
+
+async def run_until_stopped(workers: list, stop: asyncio.Event, grace: int) -> int:
+    """Run the workers until stop is set, then shut them all down. The exit code.
+
+    Shutdown stops every poller at once, lets activities in flight run for
+    grace seconds, then cancels them; the SDK reports a cancel caused by
+    worker shutdown as a retryable failure. Raises when a worker stops with
+    an error before any signal.
+    """
+    runs = [asyncio.ensure_future(w.run()) for w in workers]
+    stopped = asyncio.ensure_future(stop.wait())
+    done, _ = await asyncio.wait([*runs, stopped], return_when=asyncio.FIRST_COMPLETED)
+    failed = next((r for r in runs if r in done), None)
+    if failed is not None:
+        stopped.cancel()
+        await asyncio.gather(*(w.shutdown() for w in workers), return_exceptions=True)
+        failed.result()  # raises the worker's error
+        raise RuntimeError("a worker stopped without an error and without a signal")
+    try:
+        await asyncio.wait_for(asyncio.gather(*(w.shutdown() for w in workers)), grace + SHUTDOWN_REPORT_SECONDS)
+    except asyncio.TimeoutError:
+        logger.error(f"Work in flight did not report within {grace + SHUTDOWN_REPORT_SECONDS} s of the stop; "
+                     "exiting anyway (Temporal retries it after its timeout)")
+        return 1
+    await asyncio.gather(*runs, return_exceptions=True)
+    logger.info("Worker stopped cleanly")
+    return 0
+
+
+def exit_now(code: int) -> None:
+    """Exit without waiting for threads: a cancelled model call or clone may still run in one."""
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
+def build_workers(client, task_queue: str, activities: list, repo_activities: list = REPO_ACTIVITIES,
+                  grace: Optional[int] = None) -> list:
     """The shared-queue worker, the clone-queue worker, and the worker for this process's own queue.
 
     A clone lives on this process's disk; the clone activity reports the own
     queue and the workflow runs that run's clone-reading steps there (CORE-12).
     """
     from workflows.investigate_single_repo_workflow import clone_task_queue
+    grace = shutdown_grace_seconds() if grace is None else grace
+    options = {"graceful_shutdown_timeout": timedelta(seconds=grace)}
     own_queue = worker_task_queue(task_queue)
     clone_location.WORKER_TASK_QUEUE = own_queue
     logger.info(f"  Own task queue (steps that read this worker's clones): {own_queue}")
     return [
         Worker(client, task_queue=task_queue,
-               workflows=[InvestigateReposWorkflow, InvestigateSingleRepoWorkflow], activities=activities),
-        Worker(client, task_queue=clone_task_queue(task_queue), activities=[clone_repository_activity]),
-        Worker(client, task_queue=own_queue, activities=repo_activities),
+               workflows=[InvestigateReposWorkflow, InvestigateSingleRepoWorkflow], activities=activities, **options),
+        Worker(client, task_queue=clone_task_queue(task_queue), activities=[clone_repository_activity], **options),
+        Worker(client, task_queue=own_queue, activities=repo_activities, **options),
     ]
 
 # Health check file for ECS
@@ -177,17 +266,19 @@ def health_check_thread():
 
 def get_temporal_config():
     """Get Temporal configuration from environment variables."""
-    # Build a unique worker identity using hostname and PID
-    # This allows multiple workers (via docker compose --scale) to be
-    # distinguishable in Temporal's worker list for debugging.
+    # One identity per process, so each worker shows on its own in Temporal's
+    # poller list and the API's worker count. Hostname and PID can repeat across
+    # containers (same hostname, PID 7 under tini), hence the random suffix. An
+    # operator's TEMPORAL_IDENTITY still wins; an empty one counts as unset.
     import socket
-    default_identity = f"investigate-worker-{socket.gethostname()}-{os.getpid()}"
+    import uuid
+    default_identity = f"investigate-worker-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
     
     config = {
         'server_url': os.getenv('TEMPORAL_SERVER_URL', 'localhost:7233'),
         'namespace': os.getenv('TEMPORAL_NAMESPACE', 'default'),
         'task_queue': os.getenv('TEMPORAL_TASK_QUEUE', 'investigate-task-queue'),
-        'identity': os.getenv('TEMPORAL_IDENTITY', default_identity),
+        'identity': os.getenv('TEMPORAL_IDENTITY') or default_identity,
         'api_key': os.getenv('TEMPORAL_API_KEY'),  # Get API key from environment
     }
     
@@ -206,7 +297,18 @@ def get_temporal_config():
     return config
 
 async def main():
-    """Main function to run the Temporal worker for investigation workflows."""
+    """Run the worker until SIGTERM/SIGINT, then exit the process (see run_until_stopped)."""
+    stop = asyncio.Event()
+    install_stop_signals(stop)
+    try:
+        code = await serve(stop)
+    except Exception:
+        code = 1  # serve logged it
+    exit_now(code)
+
+
+async def serve(stop: asyncio.Event) -> int:
+    """Connect, run the workers until stop is set; the exit code."""
     logger.info("=" * 60)
     logger.info("STARTING TEMPORAL WORKER")
     logger.info(f"Python version: {sys.version}")
@@ -250,13 +352,21 @@ async def main():
         logger.info(f"  Namespace: {config['namespace']}")
         logger.info(f"  Identity: {config['identity']}")
         
-        client = await Client.connect(
+        connect = asyncio.ensure_future(Client.connect(
             config['server_url'],
             namespace=config['namespace'],
             identity=config['identity'],
             data_converter=pydantic_data_converter,
             **connection_kwargs
-        )
+        ))
+        stopped = asyncio.ensure_future(stop.wait())
+        await asyncio.wait([connect, stopped], return_when=asyncio.FIRST_COMPLETED)
+        stopped.cancel()
+        if stop.is_set() and not connect.done():
+            connect.cancel()
+            logger.info("Stopped before the connection to Temporal was made; no work was taken")
+            return 0
+        client = connect.result()
         logger.info("✓ Successfully connected to Temporal server!")
         
         # Start health check thread after successful connection
@@ -292,7 +402,9 @@ async def main():
         ]
         logger.info(f"  Activities: {[a.__name__ for a in all_activities]}")
         
-        workers = build_workers(client, config['task_queue'], all_activities)
+        grace = shutdown_grace_seconds()
+        logger.info(f"  Shutdown grace: {grace} s ({SHUTDOWN_GRACE_ENV})")
+        workers = build_workers(client, config['task_queue'], all_activities, grace=grace)
         logger.info("✓ Worker instances created successfully!")
         
         logger.info("Step 6: Starting worker run loop...")
@@ -302,8 +414,8 @@ async def main():
         logger.info("Waiting for workflows...")
         logger.info("=" * 60)
         
-        # Both, or neither: if one stops with an error the process exits.
-        await asyncio.gather(*(w.run() for w in workers))
+        # All, or none: if one stops with an error the process exits.
+        return await run_until_stopped(workers, stop, grace)
         
     except ImportError as e:
         logger.error(f"Import error - missing dependency: {str(e)}", exc_info=True)
@@ -322,7 +434,7 @@ if __name__ == "__main__":
     try:
         print(f"Starting worker from __main__ at {os.getcwd()}", flush=True)
         asyncio.run(main())
-    except KeyboardInterrupt:
+    except KeyboardInterrupt:  # Ctrl-C before the signal handlers are in place
         print("Worker stopped by user", flush=True)
         sys.exit(0)
     except Exception as e:

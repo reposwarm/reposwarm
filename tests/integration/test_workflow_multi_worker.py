@@ -319,6 +319,57 @@ async def test_killed_clone_holder_mid_run_clones_again(server, fleet):
     await REPLAYER.replay_workflow(history)
 
 
+async def test_sigterm_on_the_clone_holder_during_its_model_call(server, fleet):
+    """A deploy stops the clone holder while it runs a model call (CORE-15, AWS run 5 R5-2).
+
+    On main the worker had no SIGTERM handler: it kept polling until SIGKILL,
+    and the call it held waited for its 15 min start-to-close timeout.
+    """
+    f = fleet(env={"WORKER_SHUTDOWN_GRACE_SECONDS": "2"})
+    f.start("a")
+    f.start("b")
+    (f.work / "hold").touch()  # each model call waits for its go-<token> file, forever if none comes
+    handle = await start_single(server.client, "demo")
+    released = set()
+
+    def held():
+        return [c for c in f.events("model_call", handle.id) if c["token"] and c["token"] not in released]
+
+    stopped = None
+    while stopped is None:
+        f.wait(lambda: held(), "a held model call", 60)
+        call = held()[0]
+        holder = f.events("clone", handle.id)[0]["worker"]
+        if call["worker"] == holder and len(f.events("model_call", handle.id)) >= 2:
+            sent = time.time()
+            f.procs[holder].send_signal(signal.SIGTERM)  # our own child, by its Popen
+            (f.work / "hold").unlink()
+            stopped = holder
+            break
+        released.add(call["token"])
+        (f.work / f"go-{call['token']}").touch()
+    assert f.procs[stopped].wait(30) == 0  # 2 s grace, then the held call is handed back
+    exited = time.time()
+
+    result = await asyncio.wait_for(handle.result(), 180)
+    done = time.time()
+
+    assert exited - sent < 15
+    assert [e["code"] for e in f.events("stopped") if e["worker"] == stopped] == [0]
+    assert result.status == "success"
+    calls = f.events("model_call", handle.id)
+    after = [c for c in calls if c["t"] > sent]
+    assert after and all(c["worker"] != stopped for c in after)  # nothing new on the stopping worker
+    assert all(c["has_files"] and c["has_marker"] for c in calls)
+    assert {c["worker"] for c in f.events("clone", handle.id)} == {"a", "b"}  # cloned again on the survivor
+    # The held call came back at once; the pinned steps waited out their 30 s
+    # schedule-to-start, then the run cloned again. Not 15 min.
+    assert done - sent < 120
+    history = await handle.fetch_history()
+    assert RECLONE_PATCH in markers(history)
+    await REPLAYER.replay_workflow(history)
+
+
 async def test_old_and_new_workers_side_by_side(server, fleet, old_tree):
     """A rolling deploy: one worker on main's code, one on this branch."""
     f = fleet()
