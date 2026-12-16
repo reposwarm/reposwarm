@@ -56,7 +56,7 @@ def tail_without_userinfo(text: str, keep: int) -> str:
     That over-masks the cut line when it is a plain line with an `@`.
     """
     if len(text) <= keep:
-        return without_userinfo(text)
+        return without_userinfo(text)[-keep:]   # masking can widen the text
     tail = text[-keep:]
     end = tail.find("\n")
     first, rest = (tail, "") if end < 0 else (tail[:end], tail[end:])
