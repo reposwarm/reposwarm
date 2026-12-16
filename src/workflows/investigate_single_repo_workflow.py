@@ -63,6 +63,7 @@ CLEANUP_PATCH = "core-12-cleanup-on-failure"  # a failed run removes its clone t
 COMMIT_CHECK_PATCH = "core-12-reclone-commit-checked"  # a re-clone must be at the run's commit
 OLD_HOLDER_PATCH = "core-12-old-holder-refused"  # a clone on an older worker: stop, do not run unpinned
 CLONE_CANCEL_PATCH = "core-13-clone-cancel-cleanup"  # a cancel during a clone waits for it, then removes it
+CLONE_NO_RETRY_PATCH = "core-17-cancel-stops-clone-retries"  # a cancel during a clone stops its retries
 def clone_task_queue(task_queue: str) -> str:
     """The queue for clones, polled only by workers that also poll a queue of their own."""
     return f"{task_queue}-clone"
@@ -75,6 +76,9 @@ PINNED_START_TIMEOUT = timedelta(seconds=30)
 # when no new worker takes the clone at all does the run clone on the shared queue.
 CLONE_QUEUE_START_TIMEOUT = timedelta(minutes=2)
 MAX_CLONES = 3  # the first clone and two more
+# One clone attempt's bound; large repos (react, nextjs) need more than 3 min. Once a
+# run is cancelled, its clone gets no new attempt, so this is how long it can stay open.
+CLONE_START_TO_CLOSE = timedelta(minutes=10)
 
 
 def _clone_unreachable(error: ActivityError, pinned: bool) -> Optional[str]:
@@ -190,7 +194,7 @@ class InvestigateSingleRepoWorkflow:
         self._last_heartbeat = workflow.now()
         
         clone_options = dict(
-            start_to_close_timeout=timedelta(minutes=10),  # Increased from 3min; large repos (react, nextjs) need more time
+            start_to_close_timeout=CLONE_START_TO_CLOSE,
             retry_policy=RetryPolicy(
                 maximum_attempts=3,
                 initial_interval=timedelta(seconds=10),
@@ -250,15 +254,29 @@ class InvestigateSingleRepoWorkflow:
         The clone activity sends no heartbeat, so a cancelled run used to move on
         while the clone finished and stayed on its worker's disk, also when the
         clone's result and the cancel came in one workflow task. Shielded, the
-        activity is not cancelled: the run waits for it (at most its timeout),
-        removes the clone on its holder, then ends cancelled.
+        activity is not dropped: the run waits for it, removes the clone on its
+        holder, then ends cancelled.
+
+        CORE-17: the run also asks Temporal to cancel the activity and waits for
+        the answer. Temporal then starts no new attempt: a clone waiting for a
+        worker or in its retry backoff ends at once, a running attempt ends
+        within its start-to-close timeout (10 min) with no retry after it. Before
+        this, a clone hung on a dead git server kept a cancelled run open across
+        its retries (up to 3 attempts of 10 min). A run not cancelled keeps them.
         """
         if not workflow.patched(CLONE_CANCEL_PATCH):
             return await workflow.execute_activity(clone_repository_activity, args=args, **options)
-        clone = workflow.start_activity(clone_repository_activity, args=args, **options)
+        clone = workflow.start_activity(clone_repository_activity, args=args, **options,
+                                        cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED)
         try:
             return await asyncio.shield(clone)
         except asyncio.CancelledError:
+            # Let a result that came in the same workflow task as the cancel land
+            # first: cancelling the handle before that drops the result (the SDK
+            # re-raises the cancel), and the clone would stay on disk.
+            await workflow.wait_condition(lambda: True)
+            if workflow.patched(CLONE_NO_RETRY_PATCH):
+                clone.cancel()  # no new attempt; the result or failure still comes back here (no-op if done)
             try:
                 made = await clone
             except Exception:  # the clone failed: clone_repository_activity removed its dir

@@ -145,6 +145,29 @@ class TestOneIdentityPerWorker:
         assert len(identities) == 20
 
 
+class TestIdentityLoggedOnce:
+    """R6-6 (AWS e2e run 6): each worker start logged its Identity: line twice."""
+
+    def test_one_identity_line_per_start(self, caplog):
+        import asyncio
+        import logging
+        _get_temporal_config()
+        import investigate_worker
+
+        async def never(*args, **kwargs):
+            await asyncio.sleep(3600)
+
+        async def start():
+            stop = asyncio.Event()
+            stop.set()  # stopped while connecting: serve returns before any work
+            return await investigate_worker.serve(stop)
+
+        with patch.object(investigate_worker.Client, 'connect', never), caplog.at_level(logging.INFO):
+            assert asyncio.run(start()) == 0
+        lines = [r.getMessage() for r in caplog.records if 'Identity:' in r.getMessage()]
+        assert len(lines) == 1, lines
+
+
 class TestImageInit:
     """CORE-15: the worker ran as PID 1 with no init, so orphaned git children stayed zombies."""
 
