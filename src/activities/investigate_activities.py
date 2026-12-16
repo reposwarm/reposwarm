@@ -4,6 +4,7 @@ import stat
 import sys
 import json
 import asyncio
+import concurrent.futures
 import shutil
 import subprocess
 from typing import Optional
@@ -31,6 +32,12 @@ async def update_repos_list() -> dict:
     import json
 
     activity.logger.info("Starting repository list update")
+
+    if _repos_source() != "file":
+        # The daily list is the registered repos (or a bad REPOS_SOURCE, which read_repos_config
+        # reports): repos.json is not read, so do not spend minutes and API calls refreshing it.
+        return {"status": "skipped", "message": "REPOS_SOURCE is not 'file': the daily list comes from the "
+                                                "registered repos, repos.json is not refreshed"}
 
     # Check if CodeCommit is enabled
     codecommit_enabled = os.getenv('CODECOMMIT_ENABLED', '').lower() == 'true'
@@ -512,19 +519,156 @@ async def _update_repos_from_azure_devops() -> dict:
             "error": error_msg
         }
 
+def _repos_source() -> Optional[str]:
+    """Where the daily run's repo list comes from: REPOS_SOURCE 'table' or 'file'; None if neither.
+
+    Unset or blank: 'file' when prompt context storage is file (local development, so no
+    AWS call), else 'table'.
+    """
+    value = os.environ.get("REPOS_SOURCE", "").strip().lower()
+    if not value:
+        from utils.prompt_context import get_storage_backend
+        return "file" if get_storage_backend() == "file" else "table"
+    return value if value in ("table", "file") else None
+
+
+# The table read must end well inside read_repos_config's 30 s start-to-close timeout: a
+# timeout there fails the activity 3 times, and the workflow then ends FAILED for good.
+REPOS_READ_BUDGET_SECONDS = 20
+_REPOS_READ_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="repos-read")
+_URL_PREFIXES = ("http://", "https://")
+
+
+def _unsafe_text(text: str) -> bool:
+    """Control (Cc) or format (Cf: zero-width, bidi overrides, BOM) characters, line/paragraph
+    separators, or any space but U+0020 (NBSP and the other Zs)."""
+    import unicodedata
+    return any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") or (unicodedata.category(c) == "Zs" and c != " ")
+               for c in text)
+
+
+def _daily_refusal(name, info) -> Optional[str]:
+    """The one rule for a repo the daily run may start; None = may start, else why not.
+
+    Name: a non-empty string with no control or format characters, no line breaks, no space
+    but U+0020 and no '@' (a name may be URL-shaped, and names are logged). URL: a string
+    starting http:// or https:// (lower case) with no whitespace or control characters.
+    Enabled: unless `enabled` is false-like (false, "false" in any case or spacing, 0, null,
+    ""); missing = enabled, as reposwarm-api shows it. Last, the entry must build the very
+    InvestigateSingleRepoRequest the workflow builds from it: a model refusal would be logged
+    by the workflow with the model's text, which quotes the URL (and any password in it).
+    """
+    if not isinstance(name, str) or not name.strip():
+        return "no name"
+    if _unsafe_text(name) or "@" in name:
+        return "unsafe name"
+    if not isinstance(info, dict):
+        return "not an object"
+    url = info.get("url")
+    if not isinstance(url, str) or not url.startswith(_URL_PREFIXES):
+        return "url is not http(s)"
+    if _unsafe_text(url) or any(c.isspace() for c in url):
+        return "unsafe url"
+    if _false_like(info.get("enabled", True)):
+        return "not enabled"
+    try:
+        from models import InvestigateSingleRepoRequest
+        InvestigateSingleRepoRequest(repo_name=name, repo_url=url, repo_type=info.get("type", "generic"))
+    except Exception:  # the model's text is not used: it quotes the value
+        return "not a valid run request"
+    return None
+
+
+def _false_like(value) -> bool:
+    """false, null, 0 (a DynamoDB number is a Decimal), or a string that is "" or "false" after strip/lower."""
+    from decimal import Decimal
+    if value is None or value is False:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in ("", "false")
+    return isinstance(value, (int, float, Decimal)) and not isinstance(value, bool) and value == 0
+
+
+def _daily_repos(entries) -> dict:
+    """The daily list from (name, entry) pairs: entries that pass _daily_refusal, url and type only.
+
+    Names starting with '_' (reposwarm-api's own rows, repos.json comments) are left out
+    silently; any other refused entry is logged by name only (never its url).
+    """
+    from utils.log_safety import without_userinfo
+    repos = {}
+    for name, info in entries:
+        if isinstance(name, str) and name.startswith("_"):
+            continue
+        reason = _daily_refusal(name, info)
+        if reason:
+            activity.logger.warning(f"Left out of the daily list: {without_userinfo(repr(name), 120)} ({reason})")
+            continue
+        repos[name] = {k: info[k] for k in ("url", "type") if k in info}
+    return dict(sorted(repos.items()))
+
+
+async def _read_registered_rows() -> list:
+    """The table's repo-list rows, or TimeoutError after REPOS_READ_BUDGET_SECONDS."""
+    import time
+    from utils.dynamodb_client import get_dynamodb_client
+    deadline = time.monotonic() + REPOS_READ_BUDGET_SECONDS
+    # A thread of its own: the scan blocks, the event loop must keep running other steps, and the
+    # default pool may be full of model calls and clones, which would starve the read.
+    # shortcut: on overrun the thread is not stopped; it ends after its current page (or
+    # SSM/client set-up) returns, at the next deadline check, and until then a next read waits
+    # for it (cycles are hours apart). Upgrade: a boto3 read timeout.
+    job = asyncio.get_running_loop().run_in_executor(
+        _REPOS_READ_EXECUTOR, lambda: get_dynamodb_client().list_registered_repos(deadline))
+    job.add_done_callback(lambda j: j.cancelled() or j.exception())  # a late error is not "never retrieved"
+    return await asyncio.wait_for(asyncio.shield(job), REPOS_READ_BUDGET_SECONDS)
+
+
 @activity.defn
 async def read_repos_config() -> dict:
     """
-    Activity to read the repositories configuration from repos.json.
-    
-    Returns:
-        Dictionary containing the repositories configuration
+    The daily run's repo list: {"repositories": {name: {"url", ["type"]}}}.
+
+    REPOS_SOURCE=table: the repos registered through reposwarm-api in the DynamoDB table.
+    REPOS_SOURCE=file: prompts/repos.json. Both go through _daily_repos.
     """
-    import os
-    import json
-    
+    from utils.log_safety import without_userinfo
+
     activity.logger.info("Reading repositories configuration")
-    
+
+    # R4-6: the image's prompts/repos.json is a sample list (react, ...), not the operator's
+    # repos. A failure runs no repo this cycle and is reported under "warning", not "error":
+    # the workflow's "error" path builds a result that fails validation and so ends the
+    # long-running daily workflow for good (failed=1 with total_repos=0).
+    def no_repos(warning: str) -> dict:
+        warning = without_userinfo(warning, 300)
+        activity.logger.error(f"{warning}; no repos run this cycle")
+        return {"warning": warning, "repositories": {}}
+
+    source = _repos_source()
+    if source is None:
+        return no_repos(f"REPOS_SOURCE must be 'table' or 'file', got {os.environ.get('REPOS_SOURCE', '')[:40]!r}")
+    if source == "file":
+        data = _read_repos_file()
+        if "error" in data:
+            return data  # as before this change
+        repositories = data.get("repositories")
+        return {**data, "repositories": _daily_repos(repositories.items() if isinstance(repositories, dict) else [])}
+    try:
+        rows = await _read_registered_rows()
+    except TimeoutError:  # asyncio.wait_for's, or the scan's own deadline check
+        return no_repos(f"Reading the registered repos from the table took longer than "
+                        f"{REPOS_READ_BUDGET_SECONDS} s")
+    except Exception as e:
+        # No fallback to repos.json: that would run repos nobody registered.
+        return no_repos(f"Could not read the registered repos from the table: {type(e).__name__}: {e}")
+    repositories = _daily_repos((row.get("repository_name"), row) for row in rows)
+    activity.logger.info(f"Read {len(repositories)} registered repositories from the table ({len(rows)} rows)")
+    return {"repositories": repositories}
+
+
+def _read_repos_file() -> dict:
+    """prompts/repos.json (REPOS_SOURCE=file, and the client's lookup of a repo by name)."""
     repos_file_path = os.path.join(
         os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
         "prompts",
