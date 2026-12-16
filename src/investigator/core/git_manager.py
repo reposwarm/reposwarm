@@ -336,6 +336,12 @@ class GitRepositoryManager:
                         raise Exception(f"Failed to clone repository even with shallow clone: {shallow_msg}")
                 
                 if "Authentication failed" in str(e):
+                    # A password in the URL is what git sent (it asks no helper then), so the
+                    # provider's token was not tried: do not send the operator to it.
+                    if urlparse(repo_location).password is not None:
+                        raise Exception("Failed to clone repository: Authentication failed: the user and "
+                                        "password in the repository URL were refused. Check the URL's own "
+                                        "credentials.")
                     provider = self._detect_provider_name(repo_location)
                     raise Exception(f"Failed to clone repository: Authentication failed for {provider}. Check credentials.")
                 

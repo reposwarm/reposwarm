@@ -231,3 +231,24 @@ async def test_a_child_that_fails_is_started_once_per_cycle(table):
     assert CHILD_ONE_ATTEMPT_PATCH in {json.loads(e.marker_recorded_event_attributes.details["patch-data"]
                                                   .payloads[0].data)["id"] for e in events
                                        if e.event_type == EventType.EVENT_TYPE_MARKER_RECORDED}
+
+
+async def test_scp_and_ssh_rows_get_no_child_and_one_log_line_each_per_cycle(table, caplog):
+    """Run 9 saw no child for scp/ssh rows: a skip by rule (the worker clones http(s) only), logged
+    once per cycle by name with the reason; the URL and its userinfo are never logged."""
+    import logging
+    caplog.set_level(logging.DEBUG)
+    rows = {"a-scp": "git@github.com:o/scp.git", "b-scp-pw": f"git:{PW}@git.corp:o/r.git",
+            "c-ssh": f"ssh://git:{PW}@github.com/o/ssh", "d-ssh-port": "ssh://u@git.corp:2222/o/r.git",
+            "e-git": "git://git.corp/o/r.git"}
+    table([{"repository_name": n, "analysis_timestamp": 0, "url": u} for n, u in rows.items()] + [_row("good")])
+
+    status, events = await _first_cycle()
+
+    assert status in (WorkflowExecutionStatus.RUNNING, WorkflowExecutionStatus.CONTINUED_AS_NEW)
+    assert _children(events) == ["investigate-single-repo-good"]
+    left_out = sorted(r.getMessage().split(" ({'activity_id'")[0]  # the SDK appends the activity info
+                      for r in caplog.records if "Left out of the daily list" in r.getMessage())
+    assert left_out == [f"Left out of the daily list: {n!r} (url is not http(s))" for n in sorted(rows)]
+    assert not [r.getMessage() for r in caplog.records if PW in r.getMessage() or "git.corp" in r.getMessage()]
+    assert all(PW.encode() not in e.SerializeToString() for e in events)

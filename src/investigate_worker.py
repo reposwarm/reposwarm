@@ -85,6 +85,7 @@ try:
     from activities.investigate_activities import (
     save_to_arch_hub,
     read_repos_config,
+    list_open_single_runs,
     update_repos_list,
     save_prompt_context_activity,
     analyze_with_claude_context,
@@ -393,6 +394,7 @@ async def serve(stop: asyncio.Event) -> int:
         all_activities = [
             save_to_arch_hub, 
             read_repos_config,
+            list_open_single_runs,
             update_repos_list,
             save_prompt_context_activity,
             analyze_with_claude_context,

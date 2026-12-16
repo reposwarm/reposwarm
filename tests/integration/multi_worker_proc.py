@@ -197,7 +197,7 @@ ACTIVITIES = REPO_STEPS + [
     clone, health, hub, metadata, update_repos, read_repos,
     ia.get_prompts_config_activity, ia.read_prompt_file_activity, ia.analyze_with_claude_context,
     ia.retrieve_all_results_activity, ia.cache_dependencies_activity,
-]
+] + ([ia.list_open_single_runs] if hasattr(ia, "list_open_single_runs") else [])  # an older commit has none
 
 
 async def main():
