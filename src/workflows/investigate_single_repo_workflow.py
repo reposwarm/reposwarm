@@ -1,3 +1,4 @@
+import asyncio
 import sys
 import os
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -61,6 +62,7 @@ COMMIT_PATCH = "core-12-commit-required"    # no commit: stop before any model c
 CLEANUP_PATCH = "core-12-cleanup-on-failure"  # a failed run removes its clone too
 COMMIT_CHECK_PATCH = "core-12-reclone-commit-checked"  # a re-clone must be at the run's commit
 OLD_HOLDER_PATCH = "core-12-old-holder-refused"  # a clone on an older worker: stop, do not run unpinned
+CLONE_CANCEL_PATCH = "core-13-clone-cancel-cleanup"  # a cancel during a clone waits for it, then removes it
 def clone_task_queue(task_queue: str) -> str:
     """The queue for clones, polled only by workers that also poll a queue of their own."""
     return f"{task_queue}-clone"
@@ -201,8 +203,8 @@ class InvestigateSingleRepoWorkflow:
             # Only workers with this change poll the clone queue, so in a mixed
             # fleet the clone lands on one that reports its own queue.
             try:
-                clone_result = await workflow.execute_activity(
-                    clone_repository_activity, args=[repo_url, repo_name] + ([commit] if commit else []),
+                clone_result = await self._run_clone(
+                    [repo_url, repo_name] + ([commit] if commit else []),
                     task_queue=clone_task_queue(workflow.info().task_queue),
                     schedule_to_start_timeout=CLONE_QUEUE_START_TIMEOUT, **clone_options)
             except ActivityError as e:
@@ -216,8 +218,7 @@ class InvestigateSingleRepoWorkflow:
                 # No commit read yet, so any worker's clone is the run's commit. An older worker may take it: two arguments (no commit), maybe not pinned.
                 workflow.logger.warning("No worker took the clone from the clone queue; cloning on the shared queue")
         if clone_result is None:
-            clone_result = await workflow.execute_activity(
-                clone_repository_activity, args=[repo_url, repo_name], **clone_options)
+            clone_result = await self._run_clone([repo_url, repo_name], **clone_options)
             if ((reclone or workflow.patched(PIN_PATCH)) and not clone_result.get("worker_task_queue")
                     and workflow.patched(OLD_HOLDER_PATCH)):
                 # An older worker took it. Its steps could not be pinned, and an older worker
@@ -242,6 +243,29 @@ class InvestigateSingleRepoWorkflow:
             message=clone_result.get("message"),
             worker_task_queue=clone_result.get("worker_task_queue")
         )
+
+    async def _run_clone(self, args: list, **options) -> dict:
+        """Run the clone activity. A cancel meanwhile does not drop the clone (CORE-13).
+
+        The clone activity sends no heartbeat, so a cancelled run used to move on
+        while the clone finished and stayed on its worker's disk, also when the
+        clone's result and the cancel came in one workflow task. Shielded, the
+        activity is not cancelled: the run waits for it (at most its timeout),
+        removes the clone on its holder, then ends cancelled.
+        """
+        if not workflow.patched(CLONE_CANCEL_PATCH):
+            return await workflow.execute_activity(clone_repository_activity, args=args, **options)
+        clone = workflow.start_activity(clone_repository_activity, args=args, **options)
+        try:
+            return await asyncio.shield(clone)
+        except asyncio.CancelledError:
+            try:
+                made = await clone
+            except Exception:  # the clone failed: clone_repository_activity removed its dir
+                raise asyncio.CancelledError()
+            await self._remove_clone_quietly(made["repo_path"], made["temp_dir"],
+                                             queue=made.get("worker_task_queue"))
+            raise
 
     def _use_clone(self, clone: CloneRepositoryResult) -> None:
         # Pinned whenever the clone reports its holder's queue. A clone made by
@@ -843,10 +867,18 @@ class InvestigateSingleRepoWorkflow:
             if workflow.patched(CLEANUP_PATCH):
                 await self._remove_clone_quietly()
             raise
+        except asyncio.CancelledError:
+            # A cancel that is not a step's ActivityError (one during a re-clone, a timer).
+            if workflow.patched(CLONE_CANCEL_PATCH):
+                await self._remove_clone_quietly()
+            raise
 
-    async def _remove_clone_quietly(self, repo_path: Optional[str] = None, temp_dir: Optional[str] = None) -> None:
-        """Remove the run's clone on its holder, or the given unpinned clone on the shared queue."""
+    async def _remove_clone_quietly(self, repo_path: Optional[str] = None, temp_dir: Optional[str] = None,
+                                    queue: Optional[str] = None) -> None:
+        """Remove the run's clone on its holder, or the given clone on queue (none: the shared queue)."""
         options = {} if repo_path else self._repo_step_options()
+        if queue:
+            options = {"task_queue": queue, "schedule_to_start_timeout": PINNED_START_TIMEOUT}
         try:
             await workflow.execute_activity(
                 cleanup_repository_activity, args=[repo_path or self._repo_path, temp_dir or self._temp_dir],

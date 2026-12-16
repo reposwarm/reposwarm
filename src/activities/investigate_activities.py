@@ -4,6 +4,7 @@ import stat
 import sys
 import json
 import asyncio
+import shutil
 import subprocess
 from typing import Optional
 
@@ -1297,19 +1298,45 @@ async def clone_repository_activity(repo_url: str, repo_name: str, commit: Optio
     """
     # A worker thread: a clone can take minutes, and this process must keep
     # taking the steps of its own queue meanwhile (they wait at most 30 s).
-    result = await asyncio.to_thread(_clone_repository_sync, repo_url, repo_name)
-    if commit:
-        await asyncio.to_thread(_checkout_commit, repo_url, result["repo_path"], commit)
-    # The commit the clone is at: the workflow checks a re-clone against the run's commit.
-    head = await asyncio.to_thread(subprocess.run, ["git", "-C", result["repo_path"], "rev-parse", "HEAD"],
-                                   capture_output=True, text=True)
+    repo_dir = _new_clone_dir(repo_url)
+    clone = asyncio.ensure_future(asyncio.to_thread(_clone_repository_sync, repo_url, repo_name, repo_dir))
+    try:
+        # Shielded: when this activity is cancelled (timeout, worker shutdown) the
+        # thread goes on and may still write repo_dir, so wait for it before removing.
+        result = await asyncio.shield(clone)
+        if commit:
+            await asyncio.to_thread(_checkout_commit, repo_url, result["repo_path"], commit)
+        # The commit the clone is at: the workflow checks a re-clone against the run's commit.
+        head = await asyncio.to_thread(subprocess.run, ["git", "-C", result["repo_path"], "rev-parse", "HEAD"],
+                                       capture_output=True, text=True)
+    except BaseException:
+        # A failed or cancelled clone leaves no dir of this run behind (CORE-13).
+        if not clone.done():
+            await asyncio.wait([clone])
+        await asyncio.to_thread(shutil.rmtree, repo_dir, True)
+        raise
     if head.returncode == 0:
         result["head"] = head.stdout.strip()
+    if commit and result.get("head") != commit:
+        # The workflow stops this run CloneWrongCommit and never uses this clone: remove it here.
+        await asyncio.to_thread(shutil.rmtree, repo_dir, True)
     # The queue only this process polls: the workflow runs the steps that
     # read the clone there (CORE-12). Absent when this process polls none.
     if clone_location.WORKER_TASK_QUEUE:
         result["worker_task_queue"] = clone_location.WORKER_TASK_QUEUE
     return result
+
+
+def _clone_root() -> str:
+    """Where this process's clones go (src/temp)."""
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "temp")
+
+
+def _new_clone_dir(repo_url: str) -> str:
+    """A new dir for one clone; unique, so parallel runs of one repo never share it."""
+    import uuid
+    from investigator.core.utils import Utils
+    return os.path.join(_clone_root(), f"{Utils.extract_repo_name(repo_url)}_{str(uuid.uuid4())[:8]}")
 
 
 def _checkout_commit(repo_url: str, repo_path: str, commit: str) -> None:
@@ -1326,15 +1353,19 @@ def _checkout_commit(repo_url: str, repo_path: str, commit: str) -> None:
     subprocess.run(["git", "-C", repo_path, "fetch", "-q", "--depth", "1", "origin", commit],
                    capture_output=True, env=env)
     if subprocess.run(checkout, capture_output=True).returncode != 0:
-        raise _non_retryable(f"Commit {commit} of {repo_name_for_log(repo_url)} is no longer in the repository; "
-                             "the run cannot read the same files again")
+        from temporalio.exceptions import ApplicationError
+        raise ApplicationError(f"Commit {commit} of {repo_name_for_log(repo_url)} is no longer in the repository; "
+                               "the run cannot read the same files again", type=COMMIT_GONE, non_retryable=True)
 
 
 def repo_name_for_log(repo_url: str) -> str:
     return repo_url.rstrip("/").rsplit("/", 1)[-1]
 
 
-def _clone_repository_sync(repo_url: str, repo_name: str) -> dict:
+COMMIT_GONE = "CommitGone"  # a re-clone cannot check out the run's commit (force-push, deleted branch)
+
+
+def _clone_repository_sync(repo_url: str, repo_name: str, repo_dir: Optional[str] = None) -> dict:
     activity.logger.info(f"Cloning repository: {repo_name}")
     
     try:
@@ -1353,10 +1384,7 @@ def _clone_repository_sync(repo_url: str, repo_name: str) -> dict:
         git_manager = GitRepositoryManager(logger)
         
         # Create unique directory name to prevent conflicts in parallel execution
-        repo_name_from_url = Utils.extract_repo_name(repo_url)
-        unique_id = str(uuid.uuid4())[:8]  # Use first 8 characters of UUID
-        temp_root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "temp")
-        repo_dir = os.path.join(temp_root, f"{repo_name_from_url}_{unique_id}")
+        repo_dir = repo_dir or _new_clone_dir(repo_url)
         
         # Try to clone the repository with different strategies
         repo_path = None
