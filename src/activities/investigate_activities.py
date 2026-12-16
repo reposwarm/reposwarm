@@ -1300,6 +1300,11 @@ async def clone_repository_activity(repo_url: str, repo_name: str, commit: Optio
     result = await asyncio.to_thread(_clone_repository_sync, repo_url, repo_name)
     if commit:
         await asyncio.to_thread(_checkout_commit, repo_url, result["repo_path"], commit)
+    # The commit the clone is at: the workflow checks a re-clone against the run's commit.
+    head = await asyncio.to_thread(subprocess.run, ["git", "-C", result["repo_path"], "rev-parse", "HEAD"],
+                                   capture_output=True, text=True)
+    if head.returncode == 0:
+        result["head"] = head.stdout.strip()
     # The queue only this process polls: the workflow runs the steps that
     # read the clone there (CORE-12). Absent when this process polls none.
     if clone_location.WORKER_TASK_QUEUE:

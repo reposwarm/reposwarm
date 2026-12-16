@@ -41,7 +41,7 @@ from activities.clone_location import REPO_MISSING  # noqa: E402
 from models.activities import CacheCheckInput, CacheCheckOutput  # noqa: E402
 from workflows.investigate_repos_workflow import InvestigateReposWorkflow  # noqa: E402
 from workflows.investigate_single_repo_workflow import (  # noqa: E402
-    PIN_PATCH, RECLONE_PATCH, InvestigateSingleRepoWorkflow,
+    CLEANUP_PATCH, COMMIT_CHECK_PATCH, COMMIT_PATCH, PIN_PATCH, RECLONE_PATCH, InvestigateSingleRepoWorkflow,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -182,6 +182,16 @@ async def start_single(client, name, force=True):
         id=f"core12-{name}-{uuid.uuid4().hex[:6]}", task_queue=QUEUE)
 
 
+def push_newer(repo):
+    """A new commit on the default branch, with text no prompt of an older run may hold."""
+    token = f"pushed-after-the-first-clone-{uuid.uuid4().hex}"
+    (repo / "src" / f"{token}.js").write_text(f"// {token}\n")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com",
+                    "commit", "-q", "-m", "newer"], check=True)
+    return token
+
+
 def markers(history):
     """The patch ids recorded in a history."""
     return {json.loads(e.marker_recorded_event_attributes.details["patch-data"].payloads[0].data)["id"]
@@ -288,11 +298,7 @@ async def test_killed_clone_holder_mid_run_clones_again(server, fleet):
             f.kill(holder)
             killed = holder
             (f.work / "hold").unlink()
-            # Someone pushes meanwhile: the new clone must still read the run's commit
-            (f.fixture / "src" / "newer.js").write_text("// pushed-after-the-first-clone\n")
-            subprocess.run(["git", "-C", str(f.fixture), "add", "."], check=True)
-            subprocess.run(["git", "-C", str(f.fixture), "-c", "user.name=t", "-c", "user.email=t@example.com",
-                            "commit", "-q", "-m", "newer"], check=True)
+            newer = push_newer(f.fixture)  # someone pushes meanwhile: the new clone must still read the run's commit
         released.add(call["token"])
         (f.work / f"go-{call['token']}").touch()
 
@@ -302,7 +308,7 @@ async def test_killed_clone_holder_mid_run_clones_again(server, fleet):
     clones = f.events("clone", handle.id)
     assert [c["worker"] for c in clones] == [killed, ({"a", "b"} - {killed}).pop()]
     calls = f.events("model_call", handle.id)
-    assert len(calls) == STEPS and all(c["has_marker"] and not c["has_newer"] for c in calls)
+    assert len(calls) == STEPS and all(c["has_marker"] and newer not in c["newer"] for c in calls)
     assert all(s["found"] for s in f.events("step", handle.id))
     assert clones[1]["commit"] == clones[1]["head"] == clones[0]["head"] == result.latest_commit
     survivor = clones[1]["worker"]
@@ -349,6 +355,7 @@ async def test_run_open_during_upgrade_keeps_going(server, fleet, old_tree):
     handle = await start_single(server.client, "demo")
     f.wait(lambda: len(f.events("model_call", handle.id)) >= 3, "3 model calls on the old worker", 60)
     f.stop("old")  # its disk, and the clone, go with it
+    newer = push_newer(f.fixture)  # someone pushes during the deploy
     f.start("new1")
     f.start("new2")
 
@@ -357,9 +364,12 @@ async def test_run_open_during_upgrade_keeps_going(server, fleet, old_tree):
     assert result.status == "success"
     calls = f.events("model_call", handle.id)
     after = [c for c in calls if c["worker"] != "old"]
-    assert len(calls) >= STEPS and after and all(c["has_marker"] for c in calls)
-    assert [c["worker"] for c in f.events("clone", handle.id)][0] == "old"
-    assert len(f.events("clone", handle.id)) == 2
+    assert len(calls) >= STEPS and after and all(c["has_marker"] and newer not in c["newer"] for c in calls)
+    clones = f.events("clone", handle.id)
+    assert [c["worker"] for c in clones][0] == "old" and len(clones) == 2
+    # main's run: the re-clone still went to the clone queue, at the run's commit
+    assert clones[1]["task_queue"] == f"{QUEUE}-clone"
+    assert clones[1]["commit"] == clones[1]["head"] == result.latest_commit
     history = await handle.fetch_history()
     assert PIN_PATCH not in markers(history) and RECLONE_PATCH in markers(history)
     await REPLAYER.replay_workflow(history)
@@ -395,6 +405,30 @@ async def test_histories_recorded_on_main_replay(name):
     await REPLAYER.replay_workflow(history)
 
 
+# Recorded on this change (by the tests above and below). Each patch id is in at least one, so
+# removing, renaming or reordering a `workflow.patched` call fails replay here (core rejects a
+# recorded marker that the code no longer asks for).
+HISTORIES_WITH_MARKERS = {
+    "single_repo_history_core12_holder_killed.json": {PIN_PATCH, RECLONE_PATCH, COMMIT_CHECK_PATCH},
+    "single_repo_history_core12_open_during_upgrade.json": {RECLONE_PATCH, COMMIT_CHECK_PATCH},
+    "single_repo_history_core12_no_commit.json": {PIN_PATCH, COMMIT_PATCH, CLEANUP_PATCH},
+    "single_repo_history_core12_reclone_fails.json": {PIN_PATCH, RECLONE_PATCH, COMMIT_CHECK_PATCH, CLEANUP_PATCH},
+}
+
+
+@pytest.mark.parametrize("name", sorted(HISTORIES_WITH_MARKERS))
+async def test_histories_recorded_on_this_change_replay(name):
+    from temporalio.client import WorkflowHistory
+    history = WorkflowHistory.from_json("recorded", (DATA / name).read_text())
+    assert markers(history) == HISTORIES_WITH_MARKERS[name]
+    await REPLAYER.replay_workflow(history)
+
+
+def test_every_patch_id_has_a_recorded_history():
+    assert set().union(*HISTORIES_WITH_MARKERS.values()) == {
+        PIN_PATCH, RECLONE_PATCH, COMMIT_PATCH, CLEANUP_PATCH, COMMIT_CHECK_PATCH}
+
+
 # --- paths that end the run: time-skipping server, one in-process worker ------
 
 model_calls = []
@@ -419,15 +453,32 @@ async def claude(params: dict) -> dict:
     raise ApplicationError("must not be reached", non_retryable=True)
 
 
-def clone_to(queue):
+RUN_COMMIT = "a" * 40
+clone_args = []
+
+
+def clone_to(queue, head=None):
     @activity.defn(name="clone_repository_activity")
-    async def clone(repo_url: str, repo_name: str) -> dict:
+    async def clone(repo_url: str, repo_name: str, commit: str = None) -> dict:
         clone_count.append(activity.info().task_queue)
+        clone_args.append(commit)
         result = {"repo_path": "/clone/demo", "temp_dir": "/clone/demo", "status": "success"}
         if queue:
             result["worker_task_queue"] = queue
+        if head or commit:
+            result["head"] = head or commit
         return result
     return clone
+
+
+@activity.defn(name="check_if_repo_needs_investigation")
+async def cache_ok(params: CacheCheckInput) -> CacheCheckOutput:
+    return CacheCheckOutput(needs_investigation=True, reason="stub", latest_commit=RUN_COMMIT, branch_name="main")
+
+
+@activity.defn(name="analyze_repository_structure_activity")
+async def structure_missing(repo_path: str) -> dict:
+    raise ApplicationError(f"The clone {repo_path!r} is not on this worker", type=REPO_MISSING, non_retryable=True)
 
 
 @activity.defn(name="cleanup_repository_activity")
@@ -453,6 +504,7 @@ async def _ending_run(activities, queues=(QUEUE, f"{QUEUE}-clone"), monkeypatch=
     monkeypatch.setattr(wf, "CLONE_QUEUE_START_TIMEOUT", timedelta(seconds=2))
     model_calls.clear()
     clone_count.clear()
+    clone_args.clear()
     cleanups.clear()
     async with await WorkflowEnvironment.start_time_skipping(data_converter=pydantic_data_converter) as env:
         workers = [Worker(env.client, task_queue=q, activities=activities + [cleanup],
@@ -531,3 +583,65 @@ def test_which_failures_mean_the_clone_is_out_of_reach():
     assert _clone_unreachable(timeout(TimeoutType.START_TO_CLOSE), pinned=False) is None  # any worker: a real timeout
     assert _clone_unreachable(_activity_error(ApplicationError("x", type=REPO_MISSING)), pinned=False)
     assert _clone_unreachable(_activity_error(ApplicationError("x", type="Other")), pinned=True) is None
+
+
+async def test_reclone_after_the_commit_is_known_never_falls_back_to_an_older_worker(monkeypatch):
+    """B: the holder lost the clone and no worker polls the clone queue: stop, do not clone some other commit."""
+    cause = await _ending_run([health, prompts, claude, clone_to("own"), cache_ok, structure_missing],
+                              queues=(QUEUE, "own"), monkeypatch=monkeypatch)
+
+    assert cause.type == "CloneUnavailable" and RUN_COMMIT in cause.message and "older worker" in cause.message
+    assert clone_count == [QUEUE]  # the first clone only (no commit yet); the re-clone was refused
+    assert model_calls == [] and cleanups == [("own", "/clone/demo")]
+
+
+async def test_every_reclone_carries_the_run_commit(monkeypatch):
+    cause = await _ending_run([health, prompts, claude, clone_to("own"), cache_ok, structure_missing],
+                              queues=(QUEUE, f"{QUEUE}-clone", "own"), monkeypatch=monkeypatch)
+
+    assert cause.type == "CloneUnavailable"  # the stub holder never has the clone
+    assert clone_args == [None, RUN_COMMIT, RUN_COMMIT] and clone_count == [f"{QUEUE}-clone"] * 3
+
+
+async def test_reclone_at_another_commit_stops_the_run(monkeypatch):
+    cause = await _ending_run([health, prompts, claude, clone_to("own", head="b" * 40), cache_ok, structure_missing],
+                              queues=(QUEUE, f"{QUEUE}-clone", "own"), monkeypatch=monkeypatch)
+
+    assert cause.type == "CloneWrongCommit" and RUN_COMMIT in cause.message and "b" * 40 in cause.message
+    assert model_calls == []
+
+
+async def test_cancelled_run_removes_its_clone(monkeypatch):
+    import workflows.investigate_single_repo_workflow as wf
+    monkeypatch.setattr(wf, "PINNED_START_TIMEOUT", timedelta(seconds=2))
+    started = asyncio.Event()
+
+    @activity.defn(name="analyze_repository_structure_activity")
+    async def structure_waits(repo_path: str) -> dict:
+        started.set()
+        await asyncio.sleep(3600)
+
+    cleanups.clear()
+    acts = [health, prompts, claude, clone_to("own"), cache_ok, structure_waits, cleanup]
+    async with await WorkflowEnvironment.start_time_skipping(data_converter=pydantic_data_converter) as env:
+        workers = [Worker(env.client, task_queue=q, activities=acts,
+                          workflows=[InvestigateSingleRepoWorkflow] if q == QUEUE else [],
+                          workflow_runner=UnsandboxedWorkflowRunner()) for q in (QUEUE, f"{QUEUE}-clone", "own")]
+        for w in workers:
+            asyncio.ensure_future(w.run())
+        try:
+            handle = await env.client.start_workflow(
+                InvestigateSingleRepoWorkflow.run,
+                {"repo_name": "demo", "repo_url": "https://github.com/example/demo", "force": True},
+                id=f"core12-cancel-{uuid.uuid4().hex[:6]}", task_queue=QUEUE)
+            await asyncio.wait_for(started.wait(), 60)
+            await handle.cancel()
+            with pytest.raises(WorkflowFailureError):
+                await asyncio.wait_for(handle.result(), 60)
+            history = await handle.fetch_history()
+        finally:
+            for w in workers:
+                await w.shutdown()
+    assert cleanups == [("own", "/clone/demo")]
+    assert CLEANUP_PATCH in markers(history)
+    await REPLAYER.replay_workflow(history)

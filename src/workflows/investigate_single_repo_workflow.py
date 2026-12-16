@@ -7,6 +7,7 @@ from temporalio import workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError, TimeoutError, TimeoutType
 from datetime import timedelta, datetime
+import asyncio
 from typing import Dict, Optional
 import logging
 import uuid
@@ -59,6 +60,7 @@ PIN_PATCH = "core-12-pin-repo-steps"        # pin the repo steps to the cloning 
 RECLONE_PATCH = "core-12-reclone"           # clone again when the clone is gone
 COMMIT_PATCH = "core-12-commit-required"    # no commit: stop before any model call
 CLEANUP_PATCH = "core-12-cleanup-on-failure"  # a failed run removes its clone too
+COMMIT_CHECK_PATCH = "core-12-reclone-commit-checked"  # a re-clone must be at the run's commit
 def clone_task_queue(task_queue: str) -> str:
     """The queue for clones, polled only by workers that also poll a queue of their own."""
     return f"{task_queue}-clone"
@@ -81,7 +83,7 @@ def _clone_unreachable(error: ActivityError, pinned: bool) -> Optional[str]:
     if pinned and isinstance(cause, TimeoutError) and cause.type == TimeoutType.START_TO_CLOSE:
         # The holder stopped during the step's last attempt (earlier attempts
         # retry on its queue and end in a schedule-to-start timeout instead).
-        return "the worker that holds the clone stopped during the step"
+        return "the worker that holds the clone stopped during the step, or the step ran past its time limit"
     if isinstance(cause, ApplicationError) and cause.type == REPO_MISSING:
         return "the worker that took the step has no clone"
     return None
@@ -170,7 +172,15 @@ class InvestigateSingleRepoWorkflow:
         
         logger.info(f"DynamoDB health check passed: {health_check_result.get('message')}")
 
-    async def _clone_repository(self, repo_url: str, repo_name: str, commit: Optional[str] = None) -> CloneRepositoryResult:
+    async def _clone_repository(self, repo_url: str, repo_name: str, commit: Optional[str] = None,
+                                reclone: bool = False) -> CloneRepositoryResult:
+        """Clone; with commit (a re-clone after the run read it), only at that commit.
+
+        Every re-clone goes to the clone queue: only workers with this code
+        poll it, and only they can check out a given commit. If none takes it
+        and the run already knows its commit, the run stops: an older worker
+        would clone the newest commit and the run would mix two.
+        """
         """Clone the repository and return clone results."""
         self._current_step = 2
         self._step_name = "cloning"
@@ -187,7 +197,7 @@ class InvestigateSingleRepoWorkflow:
             ),
         )
         clone_result = None
-        if workflow.patched(PIN_PATCH):
+        if reclone or workflow.patched(PIN_PATCH):
             # Only workers with this change poll the clone queue, so in a mixed
             # fleet the clone lands on one that reports its own queue.
             try:
@@ -198,13 +208,23 @@ class InvestigateSingleRepoWorkflow:
             except ActivityError as e:
                 if not (isinstance(e.cause, TimeoutError) and e.cause.type == TimeoutType.SCHEDULE_TO_START):
                     raise
-                # An older worker may take it: two arguments (no commit), maybe not pinned.
+                if commit:
+                    raise _step_failed(
+                        f"Stopped: no worker with this version took the new clone of {repo_name} in "
+                        f"{CLONE_QUEUE_START_TIMEOUT}; the run read commit {commit} and an older worker would "
+                        "clone a different one. No more model calls are made", "CloneUnavailable") from e
+                # No commit read yet, so any worker's clone is the run's commit. An older worker may take it: two arguments (no commit), maybe not pinned.
                 workflow.logger.warning("No worker took the clone from the clone queue; cloning on the shared queue")
         if clone_result is None:
             clone_result = await workflow.execute_activity(
                 clone_repository_activity, args=[repo_url, repo_name], **clone_options)
 
         self._clones += 1
+        if commit and workflow.patched(COMMIT_CHECK_PATCH) and clone_result.get("head") != commit:
+            # Belt and braces: a step must never read a commit other than the run's.
+            raise _step_failed(f"Stopped: the new clone of {repo_name} is at {clone_result.get('head')}, not at "
+                               f"the run's commit {commit}; no more model calls are made", "CloneWrongCommit",
+                               permanent=True)
         # Convert dict result to Pydantic model
         return CloneRepositoryResult(
             repo_path=clone_result["repo_path"],
@@ -249,8 +269,8 @@ class InvestigateSingleRepoWorkflow:
                         f"after {self._clones} clone(s); no more model calls are made", "CloneUnavailable") from e
                 workflow.logger.warning(f"Cloning {self._repo_name} again: {reason}")
                 # The commit the run already read, once known: later steps read the same files.
-                self._use_clone(await self._clone_repository(self._repo_url, self._repo_name, self._latest_commit),
-                                pin=True)
+                self._use_clone(await self._clone_repository(self._repo_url, self._repo_name, self._latest_commit,
+                                                             reclone=True), pin=True)
 
     async def _check_cache(self, repo_name: str, repo_url: str, repo_path: str, prompt_versions: Optional[Dict[str, str]] = None) -> Dict:
         """Check if repository needs investigation using DynamoDB cache."""
@@ -807,8 +827,9 @@ class InvestigateSingleRepoWorkflow:
         try:
             return await self._investigate_clone(repo_name, repo_url, repo_type, force, config_overrides,
                                                  clone_result.repo_path)
-        except Exception:
-            # A failed run (CommitUnknown, CloneUnavailable, a failed step) removes its clone too
+        except (Exception, asyncio.CancelledError):
+            # A failed or cancelled run (CommitUnknown, CloneUnavailable, a failed step, a cancel)
+            # removes its clone too. A terminated run runs no more code: it cannot.
             if workflow.patched(CLEANUP_PATCH):
                 await self._remove_clone_quietly()
             raise
