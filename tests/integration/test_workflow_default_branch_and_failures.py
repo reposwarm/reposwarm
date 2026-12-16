@@ -163,8 +163,10 @@ def _use_table(monkeypatch, rows):
 
 async def _run(activities=None, request=None, timeout=60):
     async with await WorkflowEnvironment.start_time_skipping(data_converter=pydantic_data_converter) as env:
+        activities = activities or ACTIVITIES
         async with Worker(env.client, task_queue=QUEUE, workflows=[InvestigateSingleRepoWorkflow],
-                          activities=activities or ACTIVITIES):
+                          activities=activities), \
+                Worker(env.client, task_queue=f"{QUEUE}-clone", activities=activities):  # CORE-12 clone queue
             handle = await env.client.start_workflow(
                 InvestigateSingleRepoWorkflow.run, request or REPO,
                 id=f"core11-{uuid.uuid4()}", task_queue=QUEUE)
@@ -265,7 +267,8 @@ async def _run_batch(activities):
     async with await WorkflowEnvironment.start_time_skipping(data_converter=pydantic_data_converter) as env:
         async with Worker(env.client, task_queue=QUEUE,
                           workflows=[InvestigateReposWorkflow, InvestigateSingleRepoWorkflow],
-                          activities=activities + [update_repos_list, read_repos_config]):
+                          activities=activities + [update_repos_list, read_repos_config]), \
+                Worker(env.client, task_queue=f"{QUEUE}-clone", activities=activities):  # CORE-12 clone queue
             handle = await env.client.start_workflow(
                 "InvestigateReposWorkflow", {}, id=f"core11-batch-{uuid.uuid4()}", task_queue=QUEUE)
             ended = (EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED,

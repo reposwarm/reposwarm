@@ -58,6 +58,7 @@ logger = logging.getLogger(__name__)
 PIN_PATCH = "core-12-pin-repo-steps"        # pin the repo steps to the cloning worker
 RECLONE_PATCH = "core-12-reclone"           # clone again when the clone is gone
 COMMIT_PATCH = "core-12-commit-required"    # no commit: stop before any model call
+CLEANUP_PATCH = "core-12-cleanup-on-failure"  # a failed run removes its clone too
 def clone_task_queue(task_queue: str) -> str:
     """The queue for clones, polled only by workers that also poll a queue of their own."""
     return f"{task_queue}-clone"
@@ -66,14 +67,21 @@ def clone_task_queue(task_queue: str) -> str:
 # A live worker takes a task from its own queue at once (its queue has its own
 # slots and only short file steps). No start in this time: that worker is gone.
 PINNED_START_TIMEOUT = timedelta(seconds=30)
+# Clone-queue tasks wait for a free new worker, not a gone one: longer. Only
+# when no new worker takes the clone at all does the run clone on the shared queue.
+CLONE_QUEUE_START_TIMEOUT = timedelta(minutes=2)
 MAX_CLONES = 3  # the first clone and two more
 
 
-def _clone_unreachable(error: ActivityError) -> Optional[str]:
+def _clone_unreachable(error: ActivityError, pinned: bool) -> Optional[str]:
     """Why a step could not reach the clone, or None when it failed for another reason."""
     cause = error.cause
     if isinstance(cause, TimeoutError) and cause.type == TimeoutType.SCHEDULE_TO_START:
         return "the worker that holds the clone did not take the step"
+    if pinned and isinstance(cause, TimeoutError) and cause.type == TimeoutType.START_TO_CLOSE:
+        # The holder stopped during the step's last attempt (earlier attempts
+        # retry on its queue and end in a schedule-to-start timeout instead).
+        return "the worker that holds the clone stopped during the step"
     if isinstance(cause, ApplicationError) and cause.type == REPO_MISSING:
         return "the worker that took the step has no clone"
     return None
@@ -162,7 +170,7 @@ class InvestigateSingleRepoWorkflow:
         
         logger.info(f"DynamoDB health check passed: {health_check_result.get('message')}")
 
-    async def _clone_repository(self, repo_url: str, repo_name: str) -> CloneRepositoryResult:
+    async def _clone_repository(self, repo_url: str, repo_name: str, commit: Optional[str] = None) -> CloneRepositoryResult:
         """Clone the repository and return clone results."""
         self._current_step = 2
         self._step_name = "cloning"
@@ -184,13 +192,14 @@ class InvestigateSingleRepoWorkflow:
             # fleet the clone lands on one that reports its own queue.
             try:
                 clone_result = await workflow.execute_activity(
-                    clone_repository_activity, args=[repo_url, repo_name],
+                    clone_repository_activity, args=[repo_url, repo_name] + ([commit] if commit else []),
                     task_queue=clone_task_queue(workflow.info().task_queue),
-                    schedule_to_start_timeout=PINNED_START_TIMEOUT, **clone_options)
+                    schedule_to_start_timeout=CLONE_QUEUE_START_TIMEOUT, **clone_options)
             except ActivityError as e:
                 if not (isinstance(e.cause, TimeoutError) and e.cause.type == TimeoutType.SCHEDULE_TO_START):
                     raise
-                workflow.logger.warning("No worker polls the clone queue; cloning on the shared queue, not pinned")
+                # An older worker may take it: two arguments (no commit), maybe not pinned.
+                workflow.logger.warning("No worker took the clone from the clone queue; cloning on the shared queue")
         if clone_result is None:
             clone_result = await workflow.execute_activity(
                 clone_repository_activity, args=[repo_url, repo_name], **clone_options)
@@ -231,7 +240,7 @@ class InvestigateSingleRepoWorkflow:
                     activity_fn, args=make_args(self._repo_path, self._temp_dir),
                     **options, **self._repo_step_options())
             except ActivityError as e:
-                reason = _clone_unreachable(e)
+                reason = _clone_unreachable(e, pinned=bool(self._repo_queue))
                 if reason is None:
                     raise
                 if self._clones >= MAX_CLONES or not workflow.patched(RECLONE_PATCH):
@@ -239,7 +248,9 @@ class InvestigateSingleRepoWorkflow:
                         f"Stopped: the clone of {self._repo_name} cannot be reached ({reason}) "
                         f"after {self._clones} clone(s); no more model calls are made", "CloneUnavailable") from e
                 workflow.logger.warning(f"Cloning {self._repo_name} again: {reason}")
-                self._use_clone(await self._clone_repository(self._repo_url, self._repo_name), pin=True)
+                # The commit the run already read, once known: later steps read the same files.
+                self._use_clone(await self._clone_repository(self._repo_url, self._repo_name, self._latest_commit),
+                                pin=True)
 
     async def _check_cache(self, repo_name: str, repo_url: str, repo_path: str, prompt_versions: Optional[Dict[str, str]] = None) -> Dict:
         """Check if repository needs investigation using DynamoDB cache."""
@@ -793,8 +804,27 @@ class InvestigateSingleRepoWorkflow:
         # Not pinned in a run started before this change, or when an older
         # worker cloned (no queue reported): steps go to any worker, as before.
         self._use_clone(clone_result, pin=workflow.patched(PIN_PATCH))
-        repo_path = clone_result.repo_path
-        
+        try:
+            return await self._investigate_clone(repo_name, repo_url, repo_type, force, config_overrides,
+                                                 clone_result.repo_path)
+        except Exception:
+            # A failed run (CommitUnknown, CloneUnavailable, a failed step) removes its clone too
+            if workflow.patched(CLEANUP_PATCH):
+                await self._remove_clone_quietly()
+            raise
+
+    async def _remove_clone_quietly(self) -> None:
+        try:
+            await workflow.execute_activity(
+                cleanup_repository_activity, args=[self._repo_path, self._temp_dir],
+                start_to_close_timeout=timedelta(minutes=2), retry_policy=RetryPolicy(maximum_attempts=1),
+                **self._repo_step_options())
+        except Exception as e:  # the holder may be gone, with its disk
+            workflow.logger.warning(f"Could not remove the clone of {self._repo_name}: {e}")
+
+    async def _investigate_clone(self, repo_name: str, repo_url: str, repo_type: str, force: bool,
+                                 config_overrides: ConfigOverrides, repo_path: str) -> InvestigateSingleRepoResult:
+        """The steps after the clone (the rest of run before CORE-12)."""
         # Step 1.5: Get prompts configuration early to extract prompt versions for cache comparison
         logger.info(f"🔍 WORKFLOW: Loading prompts configuration early for cache comparison")
         early_prompts_result = await self._get_prompts_config(repo_path, repo_type, repo_url)

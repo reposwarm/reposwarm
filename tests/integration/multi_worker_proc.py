@@ -59,7 +59,7 @@ class FakeMessages:
         prompt = kwargs["messages"][0]["content"]
         token = uuid.uuid4().hex if os.path.exists(HOLD) else None
         event("model_call", token=token, has_files="### File Contents" in prompt,
-              has_marker=os.environ["MW_MARKER"] in prompt)
+              has_marker=os.environ["MW_MARKER"] in prompt, has_newer="pushed-after-the-first-clone" in prompt)
         while token and not os.path.exists(os.path.join(WORK, f"go-{token}")):
             time.sleep(0.05)
         block = type("Block", (), {"type": "text", "text": "stub analysis"})()
@@ -111,10 +111,13 @@ def step(name, path):
 
 
 @activity.defn(name="clone_repository_activity")
-async def clone(repo_url: str, repo_name: str) -> dict:
-    result = await ia.clone_repository_activity(repo_url, repo_name)
+async def clone(repo_url: str, repo_name: str, commit: str = None) -> dict:
+    result = await (ia.clone_repository_activity(repo_url, repo_name, commit) if commit
+                    else ia.clone_repository_activity(repo_url, repo_name))
+    head = subprocess.run(["git", "-C", result["repo_path"], "rev-parse", "HEAD"],
+                          capture_output=True, text=True).stdout.strip()
     event("clone", path=result["repo_path"], queue=result.get("worker_task_queue"),
-          task_queue=activity.info().task_queue)
+          task_queue=activity.info().task_queue, commit=commit, head=head)
     return result
 
 

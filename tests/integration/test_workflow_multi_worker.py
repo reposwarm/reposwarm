@@ -35,7 +35,7 @@ from temporalio.client import WorkflowFailureError  # noqa: E402
 from temporalio.contrib.pydantic import pydantic_data_converter  # noqa: E402
 from temporalio.exceptions import ApplicationError  # noqa: E402
 from temporalio.testing import WorkflowEnvironment  # noqa: E402
-from temporalio.worker import Replayer, Worker  # noqa: E402
+from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker  # noqa: E402
 
 from activities.clone_location import REPO_MISSING  # noqa: E402
 from models.activities import CacheCheckInput, CacheCheckOutput  # noqa: E402
@@ -286,6 +286,11 @@ async def test_killed_clone_holder_mid_run_clones_again(server, fleet):
             f.kill(holder)
             killed = holder
             (f.work / "hold").unlink()
+            # Someone pushes meanwhile: the new clone must still read the run's commit
+            (f.fixture / "src" / "newer.js").write_text("// pushed-after-the-first-clone\n")
+            subprocess.run(["git", "-C", str(f.fixture), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(f.fixture), "-c", "user.name=t", "-c", "user.email=t@example.com",
+                            "commit", "-q", "-m", "newer"], check=True)
         released.add(call["token"])
         (f.work / f"go-{call['token']}").touch()
 
@@ -295,8 +300,9 @@ async def test_killed_clone_holder_mid_run_clones_again(server, fleet):
     clones = f.events("clone", handle.id)
     assert [c["worker"] for c in clones] == [killed, ({"a", "b"} - {killed}).pop()]
     calls = f.events("model_call", handle.id)
-    assert len(calls) == STEPS and all(c["has_marker"] for c in calls)
+    assert len(calls) == STEPS and all(c["has_marker"] and not c["has_newer"] for c in calls)
     assert all(s["found"] for s in f.events("step", handle.id))
+    assert clones[1]["commit"] == clones[1]["head"] == clones[0]["head"] == result.latest_commit
     survivor = clones[1]["worker"]
     assert clones_left(f, survivor) == []
     history = await handle.fetch_history()
@@ -393,6 +399,7 @@ async def test_histories_recorded_on_main_replay(name):
 
 model_calls = []
 clone_count = []
+cleanups = []
 
 
 @activity.defn(name="check_dynamodb_health")
@@ -423,6 +430,12 @@ def clone_to(queue):
     return clone
 
 
+@activity.defn(name="cleanup_repository_activity")
+async def cleanup(repo_path: str, temp_dir: str = None) -> dict:
+    cleanups.append((activity.info().task_queue, repo_path))
+    return {"status": "success", "message": "stub"}
+
+
 @activity.defn(name="check_if_repo_needs_investigation")
 async def cache_no_clone(params: CacheCheckInput) -> CacheCheckOutput:
     raise ApplicationError("The clone '/clone/demo' is not on this worker", type=REPO_MISSING, non_retryable=True)
@@ -433,12 +446,18 @@ async def cache_no_commit(params: CacheCheckInput) -> CacheCheckOutput:
     return CacheCheckOutput(needs_investigation=True, reason="storage error: boom", latest_commit=None)
 
 
-async def _ending_run(activities, queues=(QUEUE, f"{QUEUE}-clone")):
+async def _ending_run(activities, queues=(QUEUE, f"{QUEUE}-clone"), monkeypatch=None):
+    """Run to its end. Unsandboxed so the timeouts can be short here."""
+    import workflows.investigate_single_repo_workflow as wf
+    monkeypatch.setattr(wf, "PINNED_START_TIMEOUT", timedelta(seconds=2))
+    monkeypatch.setattr(wf, "CLONE_QUEUE_START_TIMEOUT", timedelta(seconds=2))
     model_calls.clear()
     clone_count.clear()
+    cleanups.clear()
     async with await WorkflowEnvironment.start_time_skipping(data_converter=pydantic_data_converter) as env:
-        workers = [Worker(env.client, task_queue=q, activities=activities,
-                          workflows=[InvestigateSingleRepoWorkflow] if q == QUEUE else []) for q in queues]
+        workers = [Worker(env.client, task_queue=q, activities=activities + [cleanup],
+                          workflows=[InvestigateSingleRepoWorkflow] if q == QUEUE else [],
+                          workflow_runner=UnsandboxedWorkflowRunner()) for q in queues]
         for w in workers:
             asyncio.ensure_future(w.run())
         try:
@@ -457,32 +476,58 @@ async def _ending_run(activities, queues=(QUEUE, f"{QUEUE}-clone")):
     return failure.value.cause
 
 
-async def test_no_clone_anywhere_fails_before_any_model_call():
-    cause = await _ending_run([health, prompts, claude, clone_to(None), cache_no_clone])
+async def test_no_clone_anywhere_fails_before_any_model_call(monkeypatch):
+    cause = await _ending_run([health, prompts, claude, clone_to(None), cache_no_clone], monkeypatch=monkeypatch)
 
     assert cause.type == "CloneUnavailable"
     assert "cannot be reached" in cause.message and "after 3 clone(s)" in cause.message
     assert clone_count == [f"{QUEUE}-clone"] * 3 and model_calls == []
 
 
-async def test_clone_holder_never_answers_fails_before_any_model_call():
+async def test_clone_holder_never_answers_fails_before_any_model_call(monkeypatch):
     """The clone reports a queue nobody polls: each pinned step times out on schedule-to-start."""
-    cause = await _ending_run([health, prompts, claude, clone_to("nobody-polls-this")])
+    cause = await _ending_run([health, prompts, claude, clone_to("nobody-polls-this")], monkeypatch=monkeypatch)
 
     assert cause.type == "CloneUnavailable" and "did not take the step" in cause.message
     assert clone_count == [f"{QUEUE}-clone"] * 3 and model_calls == []
 
 
-async def test_no_commit_fails_before_any_model_call():
-    cause = await _ending_run([health, prompts, claude, clone_to(None), cache_no_commit])
+async def test_no_commit_fails_before_any_model_call(monkeypatch):
+    cause = await _ending_run([health, prompts, claude, clone_to("own"), cache_no_commit], queues=(QUEUE, f"{QUEUE}-clone", "own"),
+                              monkeypatch=monkeypatch)
 
     assert cause.type == "CommitUnknown" and "before any model call" in cause.message
     assert model_calls == []
+    assert cleanups == [("own", "/clone/demo")]  # the failed run removed its clone, on its holder
 
 
-async def test_no_clone_queue_poller_falls_back_to_the_shared_queue():
+async def test_no_clone_queue_poller_falls_back_to_the_shared_queue(monkeypatch):
     """No worker polls the clone queue (all old): clone on the shared queue after the timeout."""
-    cause = await _ending_run([health, prompts, claude, clone_to(None), cache_no_commit], queues=(QUEUE,))
+    cause = await _ending_run([health, prompts, claude, clone_to(None), cache_no_commit], queues=(QUEUE,),
+                              monkeypatch=monkeypatch)
 
     assert clone_count == [QUEUE]
     assert cause.type == "CommitUnknown"
+
+
+def _activity_error(cause):
+    from temporalio.exceptions import RetryState
+    from temporalio.exceptions import ActivityError
+    error = ActivityError("activity failed", scheduled_event_id=1, started_event_id=2, identity="w",
+                          activity_type="a", activity_id="1", retry_state=RetryState.MAXIMUM_ATTEMPTS_REACHED)
+    error.__cause__ = cause
+    return error
+
+
+def test_which_failures_mean_the_clone_is_out_of_reach():
+    from temporalio.exceptions import TimeoutError, TimeoutType
+    from workflows.investigate_single_repo_workflow import _clone_unreachable
+
+    def timeout(kind):
+        return _activity_error(TimeoutError("t", type=kind, last_heartbeat_details=[]))
+
+    assert _clone_unreachable(timeout(TimeoutType.SCHEDULE_TO_START), pinned=False)
+    assert _clone_unreachable(timeout(TimeoutType.START_TO_CLOSE), pinned=True)  # holder died on the last attempt
+    assert _clone_unreachable(timeout(TimeoutType.START_TO_CLOSE), pinned=False) is None  # any worker: a real timeout
+    assert _clone_unreachable(_activity_error(ApplicationError("x", type=REPO_MISSING)), pinned=False)
+    assert _clone_unreachable(_activity_error(ApplicationError("x", type="Other")), pinned=True) is None
