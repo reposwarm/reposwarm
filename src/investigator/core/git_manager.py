@@ -8,6 +8,11 @@ import shutil
 import subprocess
 from urllib.parse import urlparse, urlunparse
 from .utils import Utils
+from utils.git_process import _GitGroups, _run_git
+
+# A clone command alone (the clone activity's job deadline may cut it shorter): under the
+# clone activity's 600 s start-to-close, so a hung git is killed before the server gives up.
+GIT_CLONE_TIMEOUT_SECONDS = 540
 
 _HOST_RE = re.compile(r'^[a-z0-9.-]+$')
 _CODECOMMIT_HOST_RE = re.compile(r'^git-codecommit(-fips)?\.[a-z0-9-]+\.amazonaws\.com(\.cn)?$')
@@ -25,8 +30,10 @@ _HELPER = (
 class GitRepositoryManager:
     """Handles Git repository operations."""
 
-    def __init__(self, logger):
+    def __init__(self, logger, git_groups=None):
         self.logger = logger
+        # The clone commands run in these groups (a clone job's), so its caller can kill them.
+        self.git_groups = git_groups or _GitGroups()
         self.github_token = os.getenv('GITHUB_TOKEN')
         self.codecommit_username = os.getenv('CODECOMMIT_USERNAME')
         self.codecommit_password = os.getenv('CODECOMMIT_PASSWORD')
@@ -336,7 +343,9 @@ class GitRepositoryManager:
                 provider = self._detect_provider_name(repo_location)
                 self.logger.info(f"Using {provider} authentication via credential helper")
             
-            git.Repo.clone_from(repo_location, target_dir, env=auth_env or None)
+            # Not GitPython's clone_from: it has no timeout and cannot be killed (R7-1).
+            self._git(['git', 'clone', '-v', '--', repo_location, target_dir], GIT_CLONE_TIMEOUT_SECONDS,
+                      {**os.environ, **auth_env}, git.exc.GitCommandError)
             self.logger.info(f"Repository successfully cloned to: {target_dir}")
             return target_dir
             
@@ -364,9 +373,20 @@ class GitRepositoryManager:
                     raise Exception(f"Failed to clone repository: Authentication failed for {provider}. Check credentials.")
                 
                 raise Exception(f"Failed to clone repository: {sanitized}")
-            else:
-                raise
-    
+            if isinstance(e, subprocess.TimeoutExpired):
+                # Not str(e): it quotes the command, whose URL may hold a password.
+                raise Exception(f"Git clone timed out after {e.timeout:.0f} s") from None
+            raise
+
+    def _git(self, cmd: list, timeout: float, env=None, error=subprocess.CalledProcessError):
+        """One clone command in this manager's git groups; a non-zero exit raises error(code, cmd, ., stderr)."""
+        result = _run_git(cmd, timeout, self.git_groups, env=env, text=True)
+        if result.returncode != 0:
+            if error is subprocess.CalledProcessError:
+                raise error(result.returncode, cmd, result.stdout, result.stderr)
+            raise error(cmd, result.returncode, result.stderr)
+        return result
+
     def _shallow_clone_fallback(self, repo_location: str, target_dir: str) -> str:
         """
         Perform a shallow clone as a fallback when normal clone fails due to resource constraints.
@@ -389,14 +409,7 @@ class GitRepositoryManager:
         self.logger.debug(f"Shallow clone target: {safe_url}")
         
         try:
-            subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=600,
-                check=True,
-                env={**os.environ, **self._git_auth_env(repo_location)},
-            )
+            self._git(cmd, 600, {**os.environ, **self._git_auth_env(repo_location)})
             
             self.logger.info(f"Repository successfully shallow cloned to: {target_dir}")
             return target_dir
@@ -409,7 +422,7 @@ class GitRepositoryManager:
             error_msg = self._sanitize_error_message(e.stderr)
             raise Exception(f"Shallow clone failed: {error_msg}")
         except subprocess.TimeoutExpired:
-            raise Exception("Shallow clone timed out after 10 minutes")
+            raise Exception("Shallow clone timed out") from None
     
     def _minimal_clone_fallback(self, repo_location: str, target_dir: str) -> str:
         """
@@ -423,19 +436,20 @@ class GitRepositoryManager:
         env = {**os.environ, **self._git_auth_env(repo_location)}
         
         try:
-            subprocess.run(['git', 'init'], cwd=target_dir, check=True, capture_output=True)
+            git_c = ['git', '-C', target_dir]
+            self._git(git_c + ['init'], 60)
             
             safe_url = self._sanitize_url_for_logging(repo_location)
             self.logger.debug(f"Adding remote origin: {safe_url}")
-            subprocess.run(['git', 'remote', 'add', 'origin', repo_location], cwd=target_dir, check=True, capture_output=True)
+            self._git(git_c + ['remote', 'add', 'origin', repo_location], 60)
             
             # Configure git to minimize memory usage
-            subprocess.run(['git', 'config', 'core.compression', '0'], cwd=target_dir, check=True)
-            subprocess.run(['git', 'config', 'http.postBuffer', '524288000'], cwd=target_dir, check=True)
-            subprocess.run(['git', 'config', 'pack.windowMemory', '10m'], cwd=target_dir, check=True)
-            subprocess.run(['git', 'config', 'pack.packSizeLimit', '100m'], cwd=target_dir, check=True)
-            subprocess.run(['git', 'config', 'core.packedGitLimit', '128m'], cwd=target_dir, check=True)
-            subprocess.run(['git', 'config', 'core.packedGitWindowSize', '128m'], cwd=target_dir, check=True)
+            self._git(git_c + ['config', 'core.compression', '0'], 60)
+            self._git(git_c + ['config', 'http.postBuffer', '524288000'], 60)
+            self._git(git_c + ['config', 'pack.windowMemory', '10m'], 60)
+            self._git(git_c + ['config', 'pack.packSizeLimit', '100m'], 60)
+            self._git(git_c + ['config', 'core.packedGitLimit', '128m'], 60)
+            self._git(git_c + ['config', 'core.packedGitWindowSize', '128m'], 60)
             
             # Fetch with minimal data - using blob:none for lazy loading
             fetch_cmd = [
@@ -446,18 +460,10 @@ class GitRepositoryManager:
                 'origin', 'HEAD'
             ]
             
-            subprocess.run(
-                fetch_cmd,
-                cwd=target_dir,
-                capture_output=True,
-                text=True,
-                timeout=600,
-                check=True,
-                env=env,
-            )
+            self._git(git_c + fetch_cmd[1:], 600, env)
             
             # Checkout the fetched branch
-            subprocess.run(['git', 'checkout', 'FETCH_HEAD'], cwd=target_dir, check=True, env=env)
+            self._git(git_c + ['checkout', 'FETCH_HEAD'], 600, env)
             
             self.logger.info(f"Repository successfully cloned with minimal strategy to: {target_dir}")
             return target_dir
@@ -466,7 +472,7 @@ class GitRepositoryManager:
             error_msg = self._sanitize_error_message(str(e))
             raise Exception(f"Minimal clone failed: {error_msg}")
         except subprocess.TimeoutExpired:
-            raise Exception("Minimal clone timed out after 10 minutes")
+            raise Exception("Minimal clone timed out") from None
     
     def get_current_branch(self, repo_dir: str) -> str:
         """Get the current branch name of a git repository.

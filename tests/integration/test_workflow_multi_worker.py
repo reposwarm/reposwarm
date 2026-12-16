@@ -41,7 +41,7 @@ from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker  # noq
 
 from activities.clone_location import REPO_MISSING  # noqa: E402
 from models.activities import CacheCheckInput, CacheCheckOutput  # noqa: E402
-from workflows.investigate_repos_workflow import InvestigateReposWorkflow  # noqa: E402
+from workflows.investigate_repos_workflow import CHILD_ONE_ATTEMPT_PATCH, InvestigateReposWorkflow  # noqa: E402
 from workflows.investigate_single_repo_workflow import (  # noqa: E402
     CLEANUP_PATCH, CLONE_CANCEL_PATCH, CLONE_NO_RETRY_PATCH, COMMIT_CHECK_PATCH, COMMIT_PATCH, OLD_HOLDER_PATCH, PIN_PATCH, RECLONE_PATCH,
     InvestigateSingleRepoWorkflow,
@@ -479,6 +479,9 @@ HISTORIES_WITH_MARKERS = {
     # a hung clone's retries (dev server); the cancel and then the clone's result in one task.
     "single_repo_history_core17_cancel_during_hung_clone.json": {PIN_PATCH, CLONE_CANCEL_PATCH, CLONE_NO_RETRY_PATCH},
     "single_repo_history_core17_cancel_then_clone_result.json": {PIN_PATCH, CLONE_CANCEL_PATCH, CLONE_NO_RETRY_PATCH},
+    # CORE-18, recorded by test_a_child_that_fails_is_started_once_per_cycle (host name and paths
+    # replaced): the daily parent starts a failing child with one attempt.
+    "daily_parent_history_core18_failed_child.json": {CHILD_ONE_ATTEMPT_PATCH},
 }
 
 
@@ -528,7 +531,7 @@ def test_every_patch_id_has_a_recorded_history():
     """A new workflow.patched id fails here until a history recorded with it is in HISTORIES_WITH_MARKERS."""
     in_code = _patch_ids_in_code()
     assert {PIN_PATCH, RECLONE_PATCH, COMMIT_PATCH, CLEANUP_PATCH, COMMIT_CHECK_PATCH, OLD_HOLDER_PATCH,
-            CLONE_CANCEL_PATCH, CLONE_NO_RETRY_PATCH} <= in_code
+            CLONE_CANCEL_PATCH, CLONE_NO_RETRY_PATCH, CHILD_ONE_ATTEMPT_PATCH} <= in_code
     assert set().union(*HISTORIES_WITH_MARKERS.values()) == in_code
 
 

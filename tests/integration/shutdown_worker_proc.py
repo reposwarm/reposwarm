@@ -6,7 +6,7 @@ Runs investigate_worker.main() unchanged (signals, connect, the three workers,
 shutdown, exit) against TEMPORAL_SERVER_URL. Only analyze_with_claude_context
 is replaced: it records its start and end in <events file> and sleeps in a
 thread for the seconds its input names, like a model call (a thread a cancel
-cannot stop). The health file goes to HEALTH_FILE.
+cannot stop). The health file goes to HEALTH_FILE; clones go to CLONE_ROOT when set.
 """
 
 import asyncio
@@ -44,6 +44,9 @@ async def model_call(seconds: float) -> str:
 
 
 investigate_worker.analyze_with_claude_context = model_call
+if os.environ.get("CLONE_ROOT"):  # the clone tests: clones go here, not into src/temp
+    from activities import investigate_activities
+    investigate_activities._clone_root = lambda: os.environ["CLONE_ROOT"]
 investigate_worker.HEALTH_FILE = Path(os.environ["HEALTH_FILE"])
 event("ready")
 asyncio.run(investigate_worker.main())

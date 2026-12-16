@@ -21,6 +21,11 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+# A child run that fails is not started again in the same cycle: the next cycle runs it again.
+# Before, each failed child was retried twice at once (3 child runs ~31 s apart for a repo whose
+# clone always fails, each with the URL in its history; R7-3).
+CHILD_ONE_ATTEMPT_PATCH = "core-18-daily-child-one-attempt"
+
 
 def _invalid_request(field: str, error: ValueError) -> ApplicationError:
     """Fail the workflow once for a bad request value.
@@ -307,12 +312,13 @@ class InvestigateReposWorkflow:
                     continue
                 
                 # Start the child workflow (non-blocking)
+                child_attempts = 1 if workflow.patched(CHILD_ONE_ATTEMPT_PATCH) else 3
                 handle = await workflow.start_child_workflow(
                     InvestigateSingleRepoWorkflow.run,
                     args=[request],
                     id=f"investigate-single-repo-{repo_name}",
                     task_queue="investigate-task-queue",
-                    retry_policy=RetryPolicy(maximum_attempts=3),
+                    retry_policy=RetryPolicy(maximum_attempts=child_attempts),
                     execution_timeout=timedelta(hours=20),
                     run_timeout=timedelta(hours=1),
                     task_timeout=timedelta(minutes=10),
