@@ -715,7 +715,7 @@ async def list_open_single_runs(repo_names: list) -> dict:
             async for event in handle.fetch_history_events():
                 name = _start_repo_name(event)
                 if name in wanted:
-                    runs.setdefault(name, execution.id)
+                    runs.setdefault(name, without_userinfo(execution.id, 300))
                 break  # the start event is the first one
             if time.monotonic() > deadline:
                 raise TimeoutError

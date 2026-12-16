@@ -54,7 +54,7 @@ def table(monkeypatch):
         client = DynamoDBClient.__new__(DynamoDBClient)
         client.table_name = "test"
         client.table = FakeTable([{"repository_name": n, "analysis_timestamp": 0,
-                                   "url": f"https://github.com/o/{n}"} for n in names])
+                                   "url": f"https://github.com/o/{n.strip()}"} for n in names])
         monkeypatch.setattr(dynamodb_client, "get_dynamodb_client", lambda: client)
     return use
 
@@ -263,3 +263,54 @@ async def test_a_list_error_is_logged_by_type_only(caplog):
 
     assert found == {"warning": "could not list the open runs: RuntimeError", "runs": {}}
     assert PW not in caplog.text and "git.corp" not in caplog.text
+
+
+async def test_a_same_id_child_the_check_missed_is_skipped_not_a_failed_daily(server, table, monkeypatch, caplog):
+    """The check can miss an open run (list lag, overrun, error). Another daily run's child has this
+    run's child id: its start fails, and before this change that failure ended the daily for good."""
+    caplog.set_level(logging.INFO)
+    table(["dup", "other"])
+    held = await _open_single_run(server.client, "investigate-single-repo-dup", "dup")
+    monkeypatch.setattr(ia, "OPEN_RUNS_BUDGET_SECONDS", 0)  # the check finds nothing
+
+    status, events = await _one_cycle(server.client)
+    await held.terminate("test done")
+
+    assert status == WorkflowExecutionStatus.RUNNING
+    assert _cycle_sleep_started(events)
+    assert EventType.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_FAILED in [e.event_type for e in events]
+    assert "Chunk 1: ⊘ Skipped dup: a run of this repo is already open (investigate-single-repo-dup)" in caplog.text
+    assert "investigate-single-repo-other" in _children(events)
+
+
+async def test_a_name_with_outer_spaces_is_matched_as_the_run_writes_it(server, table, caplog):
+    caplog.set_level(logging.INFO)
+    """The request model strips the name; the docs key and a run's repo_name are the stripped name."""
+    table([" sp ", "free"])
+    held = await _open_single_run(server.client, "investigate-single-sp-1", "sp")
+    await _wait_visible(server.client, [held.id])
+
+    status, events = await _one_cycle(server.client)
+    await held.terminate("test done")
+
+    assert _cycle_sleep_started(events)
+    assert _children(events) == ["investigate-single-repo-free"]
+    assert "Left out of the daily list" not in caplog.text  # the row passed the rule
+
+
+async def test_the_check_is_bounded_while_it_waits_for_a_worker(monkeypatch):
+    """start-to-close starts only when a worker takes the check: with every activity slot busy the
+    cycle would wait without end. schedule-to-close bounds the whole wait."""
+    from datetime import timedelta
+    from workflows import investigate_repos_workflow as wf
+    asked = {}
+
+    async def execute_activity(fn, **kwargs):
+        asked.update(kwargs)
+        return {"runs": {}}
+    monkeypatch.setattr(wf.workflow, "patched", lambda patch_id: True)
+    monkeypatch.setattr(wf.workflow, "execute_activity", execute_activity)
+
+    assert await InvestigateReposWorkflow()._open_runs(["a"]) == {}
+    assert asked["schedule_to_close_timeout"] <= timedelta(seconds=60)
+    assert asked["retry_policy"].maximum_attempts == 1

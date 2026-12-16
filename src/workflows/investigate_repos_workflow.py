@@ -3,7 +3,7 @@
 from pydantic import ValidationError
 from temporalio import workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ActivityError, ApplicationError
+from temporalio.exceptions import ActivityError, ApplicationError, WorkflowAlreadyStartedError
 from activities.investigate_activities import list_open_single_runs, read_repos_config, update_repos_list
 from workflows.investigate_single_repo_workflow import InvestigateSingleRepoWorkflow
 from workflow_config import WorkflowConfig
@@ -174,6 +174,7 @@ class InvestigateReposWorkflow:
                 list_open_single_runs,
                 args=[repo_names],
                 start_to_close_timeout=timedelta(seconds=30),
+                schedule_to_close_timeout=timedelta(seconds=60),  # a busy queue does not hold the cycle
                 retry_policy=RetryPolicy(maximum_attempts=1),
             )
         except ActivityError as e:
@@ -303,7 +304,8 @@ class InvestigateReposWorkflow:
             # Start all workflows in this chunk
             chunk_handles = []
             chunk_info_map = {}
-            open_runs = await self._open_runs([name for name, _ in chunk])
+            # The request model strips the name: the stripped name is the docs key and the input's repo_name.
+            open_runs = await self._open_runs([name.strip() for name, _ in chunk if isinstance(name, str)])
             
             for repo_name, repo_info in chunk:
                 repo_url = repo_info.get("url")
@@ -338,8 +340,10 @@ class InvestigateReposWorkflow:
                     failed_count += 1
                     continue
                 
-                if repo_name in open_runs:
-                    other = without_userinfo(str(open_runs[repo_name]), 300)
+                child_id = f"investigate-single-repo-{repo_name}"
+
+                def skip_open(other: str) -> None:
+                    other = without_userinfo(other, 300)
                     logger.info(f"Chunk {chunk_num}: ⊘ Skipped {repo_name}: a run of this repo is already open "
                                 f"({other}); the next cycle runs it")
                     all_results.append(InvestigateSingleRepoResult(
@@ -351,20 +355,31 @@ class InvestigateReposWorkflow:
                         reason=f"A run of this repo is already open: {other}",
                         message=f"Skipped {repo_name}: a run of this repo is already open ({other})"
                     ))
+
+                if request.repo_name in open_runs:
+                    skip_open(str(open_runs[request.repo_name]))
                     continue
 
                 # Start the child workflow (non-blocking)
                 child_attempts = 1 if workflow.patched(CHILD_ONE_ATTEMPT_PATCH) else 3
-                handle = await workflow.start_child_workflow(
-                    InvestigateSingleRepoWorkflow.run,
-                    args=[request],
-                    id=f"investigate-single-repo-{repo_name}",
-                    task_queue="investigate-task-queue",
-                    retry_policy=RetryPolicy(maximum_attempts=child_attempts),
-                    execution_timeout=timedelta(hours=20),
-                    run_timeout=timedelta(hours=1),
-                    task_timeout=timedelta(minutes=10),
-                )
+                try:
+                    handle = await workflow.start_child_workflow(
+                        InvestigateSingleRepoWorkflow.run,
+                        args=[request],
+                        id=child_id,
+                        task_queue="investigate-task-queue",
+                        retry_policy=RetryPolicy(maximum_attempts=child_attempts),
+                        execution_timeout=timedelta(hours=20),
+                        run_timeout=timedelta(hours=1),
+                        task_timeout=timedelta(minutes=10),
+                    )
+                except WorkflowAlreadyStartedError:
+                    # A run with this child id is open (another daily run's child) and the check
+                    # missed it (list lag, check failed). Before the patch this ended the daily.
+                    if not workflow.patched(SKIP_OPEN_RUN_PATCH):
+                        raise
+                    skip_open(child_id)
+                    continue
                 
                 chunk_handles.append(handle)
                 chunk_info_map[handle] = {
