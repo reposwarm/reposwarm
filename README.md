@@ -197,7 +197,9 @@ reposwarm repos add my-frontend --url https://github.com/org/my-frontend
 reposwarm repos discover               # Auto-discover from your configured git provider (GitHub, GitLab, CodeCommit, Azure DevOps, Bitbucket)
 ```
 
-Or edit `prompts/repos.json` directly:
+The daily run with no repo list (the API's `POST /investigate/daily`, which starts the worker's `InvestigateReposWorkflow`) runs the enabled repos registered this way: the worker reads them from the DynamoDB table the API writes. It does not read `prompts/repos.json`, which in the image is a sample list. If the table cannot be read, that cycle runs no repo and the worker logs why.
+
+For local development without the API, set `REPOS_SOURCE=file` on the worker (the `env*.example` files do) and edit `prompts/repos.json` directly; the daily run then reads that file and refreshes it from your git provider as before:
 
 ```json
 {

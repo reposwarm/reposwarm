@@ -32,6 +32,12 @@ async def update_repos_list() -> dict:
 
     activity.logger.info("Starting repository list update")
 
+    if _repos_source() != "file":
+        # The daily list is the registered repos (or a bad REPOS_SOURCE, which read_repos_config
+        # reports): repos.json is not read, so do not spend minutes and API calls refreshing it.
+        return {"status": "skipped", "message": "REPOS_SOURCE is not 'file': the daily list comes from the "
+                                                "registered repos, repos.json is not refreshed"}
+
     # Check if CodeCommit is enabled
     codecommit_enabled = os.getenv('CODECOMMIT_ENABLED', '').lower() == 'true'
 
@@ -512,6 +518,12 @@ async def _update_repos_from_azure_devops() -> dict:
             "error": error_msg
         }
 
+def _repos_source() -> Optional[str]:
+    """Where the daily run's repo list comes from: REPOS_SOURCE 'table' (default) or 'file'; None if neither."""
+    value = os.environ.get("REPOS_SOURCE", "").strip().lower() or "table"
+    return value if value in ("table", "file") else None
+
+
 @activity.defn
 async def read_repos_config() -> dict:
     """
@@ -524,7 +536,34 @@ async def read_repos_config() -> dict:
     import json
     
     activity.logger.info("Reading repositories configuration")
-    
+
+    # R4-6: the image's prompts/repos.json is a sample list (react, ...), not the operator's
+    # repos. The daily run reads the repos registered through reposwarm-api unless
+    # REPOS_SOURCE=file says to use repos.json.
+    # A failure runs no repo this cycle and is reported under "warning", not "error": the
+    # workflow's "error" path builds a result that fails validation and so ends the
+    # long-running daily workflow for good (failed=1 with total_repos=0).
+    source = _repos_source()
+    if source is None:
+        warning = f"REPOS_SOURCE must be 'table' or 'file', got {os.environ.get('REPOS_SOURCE', '')[:40]!r}"
+        activity.logger.error(f"{warning}; no repos run this cycle")
+        return {"warning": warning, "repositories": {}}
+    if source == "table":
+        try:
+            from utils.dynamodb_client import get_dynamodb_client
+            repositories = get_dynamodb_client().list_registered_repos()
+        except Exception as e:
+            # No fallback to repos.json: that would run repos nobody registered.
+            warning = f"Could not read the registered repos from the table: {e}"
+            activity.logger.error(f"{warning}; no repos run this cycle")
+            return {"warning": warning, "repositories": {}}
+        activity.logger.info(f"Read {len(repositories)} registered repositories from the table")
+        return {"repositories": repositories}
+    return _read_repos_file()
+
+
+def _read_repos_file() -> dict:
+    """prompts/repos.json (REPOS_SOURCE=file, and the client's lookup of a repo by name)."""
     repos_file_path = os.path.join(
         os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
         "prompts",

@@ -25,6 +25,24 @@ from utils.storage_keys import KeyNameCreator
 logger = logging.getLogger(__name__)
 
 
+def _saved_prompt_metadata(analysis_data: Any) -> Optional[Dict[str, Any]]:
+    """The prompt versions a saved run recorded, as prompt_metadata; None if it recorded none.
+
+    save_investigation_metadata writes them inside analysis_data (as
+    prompt_metadata and as prompt_versions); the DynamoDB row has no top-level
+    prompt_metadata, so reading only that never found them (R4-4).
+    """
+    if not isinstance(analysis_data, dict):
+        return None
+    meta = analysis_data.get('prompt_metadata')
+    versions = meta.get('versions') if isinstance(meta, dict) else None
+    if not isinstance(versions, dict) or not versions:
+        versions = analysis_data.get('prompt_versions')
+    if not isinstance(versions, dict) or not versions:
+        return None
+    return {'count': len(versions), 'versions': dict(versions)}
+
+
 class InvestigationCache:
     """
     Manages investigation caching logic for repositories.
@@ -147,6 +165,8 @@ class InvestigationCache:
                 raw_data = None
             if raw_data:
                 self.logger.info(f"✅ STORAGE: Found previous investigation")
+                if not raw_data.get('prompt_metadata'):
+                    raw_data['prompt_metadata'] = _saved_prompt_metadata(raw_data.get('analysis_data'))
                 # Parse raw data into Pydantic model for validation
                 original_prompt_metadata = raw_data.get('prompt_metadata')
                 try:
