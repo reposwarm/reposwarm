@@ -191,7 +191,9 @@ async def test_a_second_cancel_while_waiting_for_the_thread_still_removes_the_cl
 
 
 async def test_a_clone_thread_that_never_ends_does_not_hold_the_activity(source, root, monkeypatch, caplog):
-    """The wait is bounded. Past it the activity ends, the dir is left (the thread may still write) and logged."""
+    """The wait is bounded. Past it the activity ends, the dir is left (the thread may still write) and logged.
+
+    Only a thread stuck outside git gets here: git commands are killed first (CORE-18)."""
     import logging
     import threading
     gate = threading.Event()
@@ -203,7 +205,6 @@ async def test_a_clone_thread_that_never_ends_does_not_hold_the_activity(source,
         return target
     monkeypatch.setattr(git_manager.GitRepositoryManager, "clone_or_update", hung_clone)
     monkeypatch.setattr(ia, "CLONE_THREAD_WAIT_SECONDS", 0.5)
-    monkeypatch.setattr(ia, "GIT_KILL_WAIT_SECONDS", 0.2)
     caplog.set_level(logging.WARNING)
     env = ActivityEnvironment()
 

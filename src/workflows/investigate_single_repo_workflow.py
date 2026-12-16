@@ -263,6 +263,10 @@ class InvestigateSingleRepoWorkflow:
         within its start-to-close timeout (10 min) with no retry after it. Before
         this, a clone hung on a dead git server kept a cancelled run open across
         its retries (up to 3 attempts of 10 min). A run not cancelled keeps them.
+
+        CORE-18 (activity and worker only, no change here): the clone activity
+        now heartbeats, so a running attempt gets the cancel within seconds,
+        kills its git commands and removes its dir.
         """
         if not workflow.patched(CLONE_CANCEL_PATCH):
             return await workflow.execute_activity(clone_repository_activity, args=args, **options)

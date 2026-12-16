@@ -152,9 +152,10 @@ SHUTDOWN_GRACE_ENV = "WORKER_SHUTDOWN_GRACE_SECONDS"
 DEFAULT_SHUTDOWN_GRACE_SECONDS = 30
 MAX_SHUTDOWN_GRACE_SECONDS = 50
 # After the grace, the time cancelled activities get to report before the
-# process exits anyway. A cancelled clone waits up to 65 s for its git thread
-# (CLONE_THREAD_WAIT_SECONDS + GIT_KILL_WAIT_SECONDS) before it reports.
+# process exits anyway. A cancelled clone kills its git commands (up to 5 s) and
+# waits up to CLONE_THREAD_WAIT_SECONDS (60 s) for its thread before it reports.
 SHUTDOWN_REPORT_SECONDS = 70
+CLONE_HEARTBEAT_THROTTLE = timedelta(seconds=2)  # see build_workers
 
 
 def shutdown_grace_seconds() -> int:
@@ -236,13 +237,19 @@ def build_workers(client, task_queue: str, activities: list, repo_activities: li
     from workflows.investigate_single_repo_workflow import clone_task_queue
     grace = shutdown_grace_seconds() if grace is None else grace
     options = {"graceful_shutdown_timeout": timedelta(seconds=grace)}
+    # The workers that take the clone (its own queue, and the shared queue after the 2 min
+    # fallback) send heartbeats at most this far apart. Temporal delivers a cancel to a running
+    # activity only in a heartbeat reply, and with no heartbeat timeout the SDK would wait 30 s.
+    clone_options = {**options, "default_heartbeat_throttle_interval": CLONE_HEARTBEAT_THROTTLE}
     own_queue = worker_task_queue(task_queue)
     clone_location.WORKER_TASK_QUEUE = own_queue
     logger.info(f"  Own task queue (steps that read this worker's clones): {own_queue}")
     return [
         Worker(client, task_queue=task_queue,
-               workflows=[InvestigateReposWorkflow, InvestigateSingleRepoWorkflow], activities=activities, **options),
-        Worker(client, task_queue=clone_task_queue(task_queue), activities=[clone_repository_activity], **options),
+               workflows=[InvestigateReposWorkflow, InvestigateSingleRepoWorkflow], activities=activities,
+               **clone_options),
+        Worker(client, task_queue=clone_task_queue(task_queue), activities=[clone_repository_activity],
+               **clone_options),
         Worker(client, task_queue=own_queue, activities=repo_activities, **options),
     ]
 

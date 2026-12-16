@@ -14,6 +14,8 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from models import AnalyzeWithClaudeInput, AnalyzeWithClaudeOutput, PromptContextDict
 from activities import clone_location
 from activities.clone_location import require_clone
+# One kill path for every git command of a clone job, the first clone included (CORE-18).
+from utils.git_process import _GitGroups, _group_alive, _kill_group, _run_git  # noqa: F401
 
 # Add parent directory to path to import investigator
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -1442,27 +1444,29 @@ async def clone_repository_activity(repo_url: str, repo_name: str, commit: Optio
     """
     # A worker thread: a clone can take minutes, and this process must keep
     # taking the steps of its own queue meanwhile (they wait at most 30 s).
+    import time
     repo_dir = _new_clone_dir(repo_url)
-    groups = _GitGroups()
+    # Every git command of this job (clone, fallbacks, fetch, checkout, rev-parse) ends by this deadline.
+    groups = _GitGroups(deadline=time.monotonic() + CLONE_JOB_TIMEOUT_SECONDS)
     job = asyncio.ensure_future(asyncio.to_thread(_clone_at_commit, repo_url, repo_name, repo_dir, commit, groups))
     try:
-        # Shielded: when this activity is cancelled (timeout, worker shutdown) the
-        # thread goes on and may still write repo_dir, so wait for it before removing.
-        result = await asyncio.shield(job)
+        # The thread goes on when this activity is cancelled (cancel, timeout, worker shutdown),
+        # so wait without cancelling it. The heartbeat is how Temporal delivers a cancel to a
+        # running activity: without it a cancel waited for the start-to-close timeout (R7-1).
+        while not job.done():
+            await asyncio.wait([job], timeout=CLONE_HEARTBEAT_SECONDS)
+            if activity.in_activity():
+                activity.heartbeat("git:cloning")
+        result = job.result()
     except BaseException:
-        # A failed or cancelled clone leaves no dir of this run behind (CORE-13).
+        # A failed or cancelled clone leaves no dir of this run behind (CORE-13). Kill its git
+        # commands first: a hung git would hold the thread and its dir (R7-1).
+        groups.kill()
         done = await _wait_through_cancels(job, CLONE_THREAD_WAIT_SECONDS)
-        if not done:
-            # Abandoned at the bound: stop the git commands this job started (fetch, checkout,
-            # rev-parse), then give its thread a moment to end.
-            groups.kill()
-            done = await _wait_through_cancels(job, GIT_KILL_WAIT_SECONDS)
         if done:
             await _wait_through_cancels(asyncio.ensure_future(asyncio.to_thread(shutil.rmtree, repo_dir, True)), None)
         else:
-            # shortcut: the first git clone (GitPython clone_from) has no timeout and is not in a
-            # group of its own, so a hung one keeps its thread and its dir. Upgrade by running it
-            # through _run_git.
+            # Only a thread stuck outside git (its git commands are killed) gets here.
             activity.logger.warning(f"The clone thread for {repo_dir} did not end within "
                                     f"{CLONE_THREAD_WAIT_SECONDS} s of the failure or cancel; its dir is left")
         raise
@@ -1476,10 +1480,16 @@ async def clone_repository_activity(repo_url: str, repo_name: str, commit: Optio
     return result
 
 
-# After a failure or cancel, the most the activity waits for its clone thread
-# (git clone has no timeout) before it gives up and leaves the dir.
+# After a failure or cancel (its git commands killed), the most the activity waits for its
+# clone thread before it gives up and leaves the dir.
 CLONE_THREAD_WAIT_SECONDS = 60
-GIT_KILL_WAIT_SECONDS = 5  # after killing an abandoned job's git commands
+# The clone activity's start-to-close is 10 min (600 s). All git commands of one clone job
+# (clone, fallbacks, fetch, checkout, rev-parse) end within 540 s, which leaves 60 s to kill
+# git, remove the partial dir and report, before the server times the attempt out (R7-1).
+CLONE_JOB_TIMEOUT_SECONDS = 540
+# How often the clone activity heartbeats while its thread runs; a cancel reaches it with the
+# next heartbeat the worker sends (see CLONE_HEARTBEAT_THROTTLE in investigate_worker).
+CLONE_HEARTBEAT_SECONDS = 1
 
 
 def _seconds_from_env(name: str, default: int, maximum: int) -> int:
@@ -1493,93 +1503,10 @@ def _seconds_from_env(name: str, default: int, maximum: int) -> int:
     return min(value, maximum)
 
 
-# The fetch of the run's commit on a re-clone. The clone activity's start-to-close
-# is 10 min (600 s) for clone and fetch together; 540 s leaves 60 s for the rest.
+# The fetch of the run's commit on a re-clone; with the clone before it, also within
+# CLONE_JOB_TIMEOUT_SECONDS.
 GIT_FETCH_TIMEOUT_SECONDS = _seconds_from_env("GIT_FETCH_TIMEOUT_SECONDS", 540, 540)
 GIT_LOCAL_TIMEOUT_SECONDS = 60   # checkout, rev-parse
-GIT_GROUP_EXIT_WAIT_SECONDS = 5  # after a kill, wait this long for the group's processes to go
-
-
-class _GitGroups:
-    """The process groups of one clone job's git commands, so they can all be killed."""
-
-    def __init__(self) -> None:
-        import threading
-        self.lock = threading.Lock()
-        self.pgids = set()
-        self.stopped = False
-
-    def kill(self) -> None:
-        with self.lock:
-            self.stopped = True
-            pgids = list(self.pgids)
-        for pgid in pgids:
-            _kill_group(pgid)
-
-
-def _kill_group(pgid: int) -> None:
-    """SIGKILL a process group (git and the transport, pack and hook children it started); wait for it to go."""
-    import signal
-    import time
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        return
-    deadline = time.monotonic() + GIT_GROUP_EXIT_WAIT_SECONDS
-    while time.monotonic() < deadline and _group_alive(pgid):
-        time.sleep(0.05)
-
-
-def _group_alive(pgid: int) -> bool:
-    """Whether a process of the group still runs. A killed child of git is re-parented and may stay
-    a zombie until its new parent reaps it; it no longer runs, so /proc (Linux) skips zombies."""
-    if not os.path.isdir("/proc/self"):
-        try:
-            os.killpg(pgid, 0)
-            return True
-        except (ProcessLookupError, PermissionError):
-            return False
-    for pid in os.listdir("/proc"):
-        if not pid.isdigit():
-            continue
-        try:
-            with open(f"/proc/{pid}/stat") as f:
-                fields = f.read().rsplit(")", 1)[1].split()
-        except OSError:
-            continue
-        if fields[2] == str(pgid) and fields[0] != "Z":  # state, ppid, pgrp
-            return True
-    return False
-
-
-def _run_git(cmd: list, timeout: float, groups: Optional["_GitGroups"] = None, env=None,
-             text: bool = False) -> subprocess.CompletedProcess:
-    """subprocess.run in a process group of its own: a timeout kills the whole group, not only git."""
-    groups = groups or _GitGroups()
-    with groups.lock:
-        if groups.stopped:
-            raise RuntimeError("The clone was abandoned; no more git commands are run")
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=text,
-                                start_new_session=True)
-        groups.pgids.add(proc.pid)
-    try:
-        try:
-            out, err = proc.communicate(timeout=timeout)
-        except BaseException:
-            # A timeout, or anything else (OverflowError for a huge timeout, a signal): git must
-            # not keep running while the caller removes its dir.
-            _kill_group(proc.pid)
-            try:
-                proc.communicate()
-            except Exception:
-                pass
-            raise
-    finally:
-        with groups.lock:
-            groups.pgids.discard(proc.pid)
-    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
-
-
 async def _wait_through_cancels(job: "asyncio.Future", bound: Optional[float]) -> bool:
     """Wait for job, also through further cancels of this task. False if bound (s) passed first."""
     loop = asyncio.get_running_loop()
@@ -1600,7 +1527,7 @@ async def _wait_through_cancels(job: "asyncio.Future", bound: Optional[float]) -
 def _clone_at_commit(repo_url: str, repo_name: str, repo_dir: str, commit: Optional[str],
                      groups: Optional["_GitGroups"] = None) -> dict:
     """Clone, check out commit (when given) and read HEAD: one thread job, so a cancel waits for all of it."""
-    result = _clone_repository_sync(repo_url, repo_name, repo_dir)
+    result = _clone_repository_sync(repo_url, repo_name, repo_dir, groups)
     if commit:
         _checkout_commit(repo_url, result["repo_path"], commit, groups)
     # The commit the clone is at: the workflow checks a re-clone against the run's commit.
@@ -1649,7 +1576,8 @@ def repo_name_for_log(repo_url: str) -> str:
 COMMIT_GONE = "CommitGone"  # a re-clone cannot check out the run's commit (force-push, deleted branch)
 
 
-def _clone_repository_sync(repo_url: str, repo_name: str, repo_dir: Optional[str] = None) -> dict:
+def _clone_repository_sync(repo_url: str, repo_name: str, repo_dir: Optional[str] = None,
+                           groups: Optional["_GitGroups"] = None) -> dict:
     activity.logger.info(f"Cloning repository: {repo_name}")
     
     try:
@@ -1665,7 +1593,8 @@ def _clone_repository_sync(repo_url: str, repo_name: str, repo_dir: Optional[str
         import logging
         
         logger = logging.getLogger(__name__)
-        git_manager = GitRepositoryManager(logger)
+        groups = groups or _GitGroups()
+        git_manager = GitRepositoryManager(logger, groups)
         
         # Create unique directory name to prevent conflicts in parallel execution
         repo_dir = repo_dir or _new_clone_dir(repo_url)
@@ -1694,7 +1623,7 @@ def _clone_repository_sync(repo_url: str, repo_name: str, repo_dir: Optional[str
                 # Strategy 2: Try shallow clone with depth=1
                 try:
                     activity.logger.info(f"Attempting shallow clone (depth=1) for {repo_name}")
-                    repo_path = _shallow_clone_repository(repo_url, repo_dir, depth=1, logger=logger)
+                    repo_path = _shallow_clone_repository(repo_url, repo_dir, depth=1, logger=logger, groups=groups)
                     temp_dir = repo_dir
                 except Exception as shallow_error:
                     activity.logger.warning(f"Shallow clone with depth=1 failed: {str(shallow_error)}")
@@ -1706,7 +1635,7 @@ def _clone_repository_sync(repo_url: str, repo_name: str, repo_dir: Optional[str
                     # Strategy 3: Try minimal clone (single branch, no tags, depth=1)
                     try:
                         activity.logger.info(f"Attempting minimal clone for {repo_name}")
-                        repo_path = _minimal_clone_repository(repo_url, repo_dir, logger=logger)
+                        repo_path = _minimal_clone_repository(repo_url, repo_dir, logger=logger, groups=groups)
                         temp_dir = repo_dir
                     except Exception as minimal_error:
                         last_error = minimal_error
@@ -1733,7 +1662,8 @@ def _clone_repository_sync(repo_url: str, repo_name: str, repo_dir: Optional[str
         raise Exception(f"Failed to clone repository: {str(e)}") from e
 
 
-def _shallow_clone_repository(repo_url: str, target_dir: str, depth: int = 1, logger=None) -> str:
+def _shallow_clone_repository(repo_url: str, target_dir: str, depth: int = 1, logger=None,
+                              groups: Optional["_GitGroups"] = None) -> str:
     """
     Perform a shallow clone with specified depth to reduce memory usage.
     
@@ -1780,12 +1710,10 @@ def _shallow_clone_repository(repo_url: str, target_dir: str, depth: int = 1, lo
     if logger:
         logger.debug(f"Clone command: {log_cmd}")
     
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=600  # 10 minute timeout
-    )
+    try:
+        result = _run_git(cmd, 600, groups, text=True)  # killable, within the clone job's deadline
+    except subprocess.TimeoutExpired:
+        raise Exception("Shallow clone timed out") from None  # str(e) would quote the token URL
     
     if result.returncode != 0:
         # Sanitize error message to avoid exposing tokens
@@ -1797,7 +1725,8 @@ def _shallow_clone_repository(repo_url: str, target_dir: str, depth: int = 1, lo
     return target_dir
 
 
-def _minimal_clone_repository(repo_url: str, target_dir: str, logger=None) -> str:
+def _minimal_clone_repository(repo_url: str, target_dir: str, logger=None,
+                              groups: Optional["_GitGroups"] = None) -> str:
     """
     Perform a minimal clone with aggressive optimization for low memory environments.
     
@@ -1828,8 +1757,16 @@ def _minimal_clone_repository(repo_url: str, target_dir: str, logger=None) -> st
     if logger:
         logger.info("Performing minimal clone with aggressive optimizations")
     
+    git_c = ['git', '-C', target_dir]
+
+    def run(args, timeout=60):  # killable, within the clone job's deadline; check=True as before
+        result = _run_git(git_c + args, timeout, groups, text=True)
+        if result.returncode != 0:
+            raise subprocess.CalledProcessError(result.returncode, git_c[:1] + args[:1], result.stdout, result.stderr)
+        return result
+
     # Initialize repository
-    subprocess.run(['git', 'init'], cwd=target_dir, check=True)
+    run(['init'])
     
     # Add remote (don't log the URL with token)
     if logger:
@@ -1838,13 +1775,13 @@ def _minimal_clone_repository(repo_url: str, target_dir: str, logger=None) -> st
         if github_token and github_token in auth_url:
             safe_url = auth_url.replace(github_token, '***HIDDEN***')
         logger.debug(f"Adding remote origin: {safe_url}")
-    subprocess.run(['git', 'remote', 'add', 'origin', auth_url], cwd=target_dir, check=True)
+    run(['remote', 'add', 'origin', auth_url])
     
     # Configure to minimize memory usage
-    subprocess.run(['git', 'config', 'core.compression', '0'], cwd=target_dir, check=True)
-    subprocess.run(['git', 'config', 'http.postBuffer', '524288000'], cwd=target_dir, check=True)
-    subprocess.run(['git', 'config', 'pack.windowMemory', '10m'], cwd=target_dir, check=True)
-    subprocess.run(['git', 'config', 'pack.packSizeLimit', '100m'], cwd=target_dir, check=True)
+    run(['config', 'core.compression', '0'])
+    run(['config', 'http.postBuffer', '524288000'])
+    run(['config', 'pack.windowMemory', '10m'])
+    run(['config', 'pack.packSizeLimit', '100m'])
     
     # Fetch with minimal data
     fetch_cmd = [
@@ -1855,13 +1792,10 @@ def _minimal_clone_repository(repo_url: str, target_dir: str, logger=None) -> st
         'origin', 'HEAD'
     ]
     
-    result = subprocess.run(
-        fetch_cmd,
-        cwd=target_dir,
-        capture_output=True,
-        text=True,
-        timeout=600
-    )
+    try:
+        result = _run_git(git_c + fetch_cmd[1:], 600, groups, text=True)
+    except subprocess.TimeoutExpired:
+        raise Exception("Minimal fetch timed out") from None
     
     if result.returncode != 0:
         # Sanitize error message to avoid exposing tokens
@@ -1871,7 +1805,7 @@ def _minimal_clone_repository(repo_url: str, target_dir: str, logger=None) -> st
         raise Exception(f"Minimal fetch failed: {error_msg}")
     
     # Checkout the fetched branch
-    subprocess.run(['git', 'checkout', 'FETCH_HEAD'], cwd=target_dir, check=True)
+    run(['checkout', 'FETCH_HEAD'], 600)
     
     return target_dir
 

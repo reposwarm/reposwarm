@@ -256,3 +256,108 @@ async def test_signal_before_the_connection_exits_clean(tmp_path):
         finally:
             w.close()
 
+
+
+# --- a hung first clone on the real worker (R7-1, CORE-18) ------------------------------------
+
+@workflow.defn(sandboxed=False)
+class CloneProbe:
+    """The clone activity on the clone queue, with the real workflow's timeout and retries and no
+    heartbeat timeout; a cancel of this workflow asks Temporal to cancel the clone and waits."""
+
+    @workflow.run
+    async def run(self, url: str) -> dict:
+        return await workflow.execute_activity(
+            "clone_repository_activity", args=[url, "demo", None], task_queue=f"{QUEUE}-clone", result_type=dict,
+            start_to_close_timeout=timedelta(minutes=10),
+            retry_policy=RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=10)),
+            cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED)
+
+
+SLEEP_MARK = f"40.{os.getpid()}{int(time.time() * 1000) % 1000:03d}"  # this run's fake-git sleep
+
+
+def fake_git_sleeps():
+    out = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
+    return [int(line.split()[0]) for line in out.splitlines() if line.split()[1:] == ["sleep", SLEEP_MARK]]
+
+
+@pytest.fixture
+def hung_clone(tmp_path):
+    """Env for a worker child whose `git clone` hangs (a git server that never answers), and its clone root.
+
+    The fake git starts a child (as git starts git-remote-http) that sleeps; both are in the
+    group the clone activity started. Any sleep left is killed by its exact pid afterwards.
+    """
+    import shutil
+    bin_dir, clones = tmp_path / "bin", tmp_path / "clones"
+    bin_dir.mkdir()
+    clones.mkdir()
+    (bin_dir / "git").write_text(f'''#!/bin/sh
+for a in "$@"; do [ "$a" = clone ] && {{ sleep {SLEEP_MARK} </dev/null >/dev/null 2>&1; exit 128; }}; done
+exec "{shutil.which("git")}" "$@"
+''')
+    (bin_dir / "git").chmod(0o755)
+    yield {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "CLONE_ROOT": str(clones)}, clones
+    for pid in fake_git_sleeps():
+        os.kill(pid, signal.SIGKILL)
+
+
+@pytest.fixture
+async def clone_server():
+    env = await WorkflowEnvironment.start_local(data_converter=pydantic_data_converter, dev_server_log_level="error")
+    async with env:
+        async with Worker(env.client, task_queue=PROBE_QUEUE, workflows=[CloneProbe]):
+            yield env
+
+
+async def test_a_cancel_ends_a_hung_clone_in_seconds_on_a_live_worker(clone_server, tmp_path, hung_clone):
+    """Main: the clone sent no heartbeat, so the cancel waited for the 10 min start-to-close, and
+    after it the git process, the thread and the dir stayed on the live worker (R7-1)."""
+    env, clones = hung_clone
+    home = tmp_path / "w"
+    home.mkdir()
+    w = Child(clone_server.client.service_client.config.target_host, home, **env)
+    try:
+        await w.wait_polling()
+        handle = await clone_server.client.start_workflow(
+            CloneProbe.run, "https://git.invalid/o/demo", id=f"core18-{uuid.uuid4().hex[:8]}", task_queue=PROBE_QUEUE)
+        await w.wait_for(lambda: fake_git_sleeps() and os.listdir(clones), "the clone to hang")
+        await asyncio.sleep(1)
+        await handle.cancel()
+        cancelled = time.monotonic()
+        with pytest.raises(Exception):
+            await asyncio.wait_for(handle.result(), 30)
+        took = time.monotonic() - cancelled
+        print(f"cancel to close: {took:.2f} s")
+        assert took < 8, took  # heartbeat (1 s) + throttle (2 s) + kill; main: up to 600 s
+        assert fake_git_sleeps() == [] and os.listdir(clones) == []
+        assert "did not end within" not in w.text()
+        assert w.proc.poll() is None  # the worker lives on
+        attempts = [e async for e in handle.fetch_history_events() if e.HasField("activity_task_started_event_attributes")]
+        assert len(attempts) == 1
+    finally:
+        w.signal()
+        await w.exit_code(GRACE + 15)
+
+
+async def test_sigterm_during_a_hung_clone_kills_git_and_removes_the_dir(clone_server, tmp_path, hung_clone):
+    env, clones = hung_clone
+    home = tmp_path / "w"
+    home.mkdir()
+    w = Child(clone_server.client.service_client.config.target_host, home, **env)
+    try:
+        await w.wait_polling()
+        handle = await clone_server.client.start_workflow(
+            CloneProbe.run, "https://git.invalid/o/demo", id=f"core18-{uuid.uuid4().hex[:8]}", task_queue=PROBE_QUEUE)
+        await w.wait_for(lambda: fake_git_sleeps() and os.listdir(clones), "the clone to hang")
+        sent = w.signal()
+        code = await w.exit_code(GRACE + 20)
+        assert code == 0, w.text()[-3000:]
+        print(f"SIGTERM to exit: {time.time() - sent:.2f} s (grace {GRACE} s)")
+        assert time.time() - sent < GRACE + 10  # grace, then the cancel kills git at once (main: +65 s)
+        assert fake_git_sleeps() == [] and os.listdir(clones) == []
+        assert "did not end within" not in w.text()
+        await handle.terminate("test done")
+    finally:
+        w.close()

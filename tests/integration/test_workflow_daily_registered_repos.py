@@ -20,12 +20,14 @@ from temporalio.api.enums.v1 import EventType  # noqa: E402
 from temporalio.client import WorkflowExecutionStatus  # noqa: E402
 from temporalio.contrib.pydantic import pydantic_data_converter  # noqa: E402
 from temporalio.testing import WorkflowEnvironment  # noqa: E402
-from temporalio.worker import Worker  # noqa: E402
+from temporalio import workflow  # noqa: E402
+from temporalio.exceptions import ApplicationError  # noqa: E402
+from temporalio.worker import UnsandboxedWorkflowRunner, Worker  # noqa: E402
 
 from activities.investigate_activities import read_repos_config, update_repos_list  # noqa: E402
 from utils import dynamodb_client  # noqa: E402
 from utils.dynamodb_client import DynamoDBClient  # noqa: E402
-from workflows.investigate_repos_workflow import InvestigateReposWorkflow  # noqa: E402
+from workflows.investigate_repos_workflow import CHILD_ONE_ATTEMPT_PATCH, InvestigateReposWorkflow  # noqa: E402
 from workflows.investigate_single_repo_workflow import InvestigateSingleRepoWorkflow  # noqa: E402
 
 QUEUE = "investigate-task-queue"
@@ -180,3 +182,52 @@ async def test_a_table_read_slower_than_the_activity_timeout_does_not_end_the_da
     assert _cycle_sleep_started(events) and _children(events) == []
     assert EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT not in _types(events)
     assert time.monotonic() - started < 30
+
+
+# --- R7-3: a child that fails is started once per cycle ----------------------------------------
+
+CHILD_STARTS = []
+
+
+@workflow.defn(name="InvestigateSingleRepoWorkflow")
+class AlwaysFailingChild:
+    """Stands for a repo whose clone always fails: the run ends failed, retryable."""
+
+    @workflow.run
+    async def run(self, request: dict) -> dict:
+        CHILD_STARTS.append(workflow.info().run_id)
+        raise ApplicationError("Failed to clone repository: Authentication failed for GitHub")
+
+
+async def test_a_child_that_fails_is_started_once_per_cycle(table):
+    """R7-3: the parent started each child with maximum_attempts=3, so a repo whose clone always
+    fails ran 3 times, ~31 s apart, each run with the URL in its history. Now 1 per cycle."""
+    table([_row("fails")])
+    CHILD_STARTS.clear()
+    async with await WorkflowEnvironment.start_time_skipping(data_converter=pydantic_data_converter) as env:
+        async with Worker(env.client, task_queue=QUEUE, workflows=[InvestigateReposWorkflow, AlwaysFailingChild],
+                          activities=[update_repos_list, read_repos_config],
+                          workflow_runner=UnsandboxedWorkflowRunner()):
+            handle = await env.client.start_workflow(
+                "InvestigateReposWorkflow", {}, id=f"daily-{uuid.uuid4()}", task_queue=QUEUE)
+            events = []
+            for _ in range(400):
+                events = [e async for e in handle.fetch_history_events()]
+                if _cycle_sleep_started(events):
+                    break
+                await asyncio.sleep(0.1)
+            await asyncio.sleep(1)  # a retry, if any, would start within its 1 s backoff
+            history = await handle.fetch_history()
+            if os.environ.get("RECORD_CORE18_HISTORY"):
+                with open(os.environ["RECORD_CORE18_HISTORY"], "w") as f:
+                    f.write(history.to_json())
+            await handle.terminate()
+
+    assert _cycle_sleep_started(events)
+    assert _children(events) == ["investigate-single-repo-fails"]
+    assert EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_FAILED in _types(events)
+    assert len(CHILD_STARTS) == 1, CHILD_STARTS
+    import json
+    assert CHILD_ONE_ATTEMPT_PATCH in {json.loads(e.marker_recorded_event_attributes.details["patch-data"]
+                                                  .payloads[0].data)["id"] for e in events
+                                       if e.event_type == EventType.EVENT_TYPE_MARKER_RECORDED}

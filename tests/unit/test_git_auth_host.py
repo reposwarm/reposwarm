@@ -120,8 +120,11 @@ def test_auth_env_appends_after_existing_git_config_count(manager):
 
 
 def test_no_global_git_config_calls(manager, tmp_path):
+    import subprocess
     with patch('investigator.core.git_manager.subprocess.run') as run, \
-         patch('git.Repo.clone_from'):
+         patch('investigator.core.git_manager._run_git',
+               side_effect=lambda cmd, *a, **k: subprocess.CompletedProcess(cmd, 0, '', '')) as git:
         manager.clone_or_update('https://github.com/a/b.git', str(tmp_path / 'target'))
-    for call in run.call_args_list:
+    assert git.call_args_list  # the clone itself (killable, CORE-18)
+    for call in run.call_args_list + git.call_args_list:
         assert '--global' not in call.args[0]
