@@ -436,7 +436,8 @@ async def test_histories_recorded_on_this_change_replay(name):
 def _patch_ids_in_code() -> set:
     """Every id passed to patched / deprecate_patch in src/workflows/*.py.
 
-    Matches `workflow.patched(...)` and a bare `patched(...)` (from-import). The id
+    Matches `workflow.patched(...)`, a bare `patched(...)` and an alias from
+    `from temporalio.workflow import patched as p`. The id
     must be a string literal or a module-level constant of that module.
     """
     import ast
@@ -445,12 +446,15 @@ def _patch_ids_in_code() -> set:
     ids = set()
     for path in sorted((ROOT / "src" / "workflows").glob("*.py")):
         module = importlib.import_module(f"workflows.{path.stem}")
-        for node in ast.walk(ast.parse(path.read_text())):
+        tree = ast.parse(path.read_text())
+        bare = set(names) | {a.asname for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
+                             for a in n.names if a.name in names and a.asname}
+        for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
             func = node.func
             if not ((isinstance(func, ast.Attribute) and func.attr in names)
-                    or (isinstance(func, ast.Name) and func.id in names)):
+                    or (isinstance(func, ast.Name) and func.id in bare)):
                 continue
             arg = node.args[0] if node.args else None
             if isinstance(arg, ast.Constant) and isinstance(arg.value, str):

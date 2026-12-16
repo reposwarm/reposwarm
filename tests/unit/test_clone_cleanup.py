@@ -115,7 +115,7 @@ async def test_a_failed_clone_leaves_another_runs_clone_of_the_same_repo(source,
 async def test_dir_already_gone_keeps_the_real_error(source, root, monkeypatch):
     import shutil
 
-    def gone(repo_url, repo_path, commit):
+    def gone(repo_url, repo_path, commit, groups=None):
         shutil.rmtree(repo_path)
         raise ApplicationError("gone", type=ia.COMMIT_GONE, non_retryable=True)
     monkeypatch.setattr(ia, "_checkout_commit", gone)
@@ -142,11 +142,11 @@ async def test_cancel_while_the_checkout_thread_runs_removes_the_clone_after_it(
     path, commit = source
     real = ia._checkout_commit
 
-    def slow_checkout(repo_url, repo_path, c):
+    def slow_checkout(repo_url, repo_path, c, groups=None):
         time.sleep(0.6)  # a slow fetch of the run's commit; git makes the dirs it writes to
         os.makedirs(os.path.join(repo_path, ".git", "objects", "pack"), exist_ok=True)
         open(os.path.join(repo_path, ".git", "objects", "pack", "fetched-late.pack"), "w").close()
-        real(repo_url, repo_path, c)
+        real(repo_url, repo_path, c, groups)
     monkeypatch.setattr(ia, "_checkout_commit", slow_checkout)
     env = ActivityEnvironment()
 
@@ -180,16 +180,21 @@ async def test_a_second_cancel_while_waiting_for_the_thread_still_removes_the_cl
     assert left(root) == []
 
 
-async def test_a_clone_thread_that_never_ends_does_not_hold_the_activity(source, root, monkeypatch):
-    """The wait for the thread is bounded; past it the activity ends and that dir is left (logged)."""
+async def test_a_clone_thread_that_never_ends_does_not_hold_the_activity(source, root, monkeypatch, caplog):
+    """The wait is bounded. Past it the activity ends, the dir is left (the thread may still write) and logged."""
+    import logging
     import threading
     gate = threading.Event()
 
     def hung_clone(self, url, target):
+        os.makedirs(target)
         gate.wait(10)
+        open(os.path.join(target, "late"), "w").close()
         return target
     monkeypatch.setattr(git_manager.GitRepositoryManager, "clone_or_update", hung_clone)
     monkeypatch.setattr(ia, "CLONE_THREAD_WAIT_SECONDS", 0.5)
+    monkeypatch.setattr(ia, "GIT_KILL_WAIT_SECONDS", 0.2)
+    caplog.set_level(logging.WARNING)
     env = ActivityEnvironment()
 
     run = asyncio.ensure_future(env.run(ia.clone_repository_activity, source[0], "demo"))
@@ -200,5 +205,119 @@ async def test_a_clone_thread_that_never_ends_does_not_hold_the_activity(source,
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(run, 5)
         assert time.monotonic() - started < 3
+        assert len(left(root)) == 1  # not removed under a live thread
+        assert any("did not end within" in r.getMessage() for r in caplog.records)
     finally:
         gate.set()
+
+
+# --- every git command the job runs is in a process group of its own --------------
+
+MARK = f"20.{os.getpid()}{int(time.time() * 1000) % 1000:03d}"  # this run's 20 s sleep, to find its processes
+
+
+def sleepers():
+    out = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
+    return [int(line.split()[0]) for line in out.splitlines() if line.split()[1:] == ["sleep", MARK]]
+
+
+@pytest.fixture
+def hanging_git(tmp_path, monkeypatch):
+    """`git` on PATH runs the real git, except the subcommand in HANG, which starts a child that sleeps."""
+    import shutil
+    real = shutil.which("git")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "git").write_text(f'''#!/bin/sh
+for a in "$@"; do [ "$a" = "$HANG" ] && {{ sleep {MARK}; exit 1; }}; done
+exec "{real}" "$@"
+''')
+    (bin_dir / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    yield lambda subcommand: monkeypatch.setenv("HANG", subcommand)
+    for pid in sleepers():  # only this test's sleep, by exact pid
+        os.kill(pid, 9)
+
+
+def _timed_out_and_left_nothing(call):
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        call()
+    assert time.monotonic() - started < 5
+    assert sleepers() == []  # git's child was killed with it
+
+
+def test_fetch_timeout_kills_the_whole_group(source, hanging_git, monkeypatch):
+    path, _ = source
+    hanging_git("fetch")
+    monkeypatch.setattr(ia, "GIT_FETCH_TIMEOUT_SECONDS", 1)
+    _timed_out_and_left_nothing(lambda: ia._checkout_commit(path, ia._clone_at_commit(
+        path, "demo", ia._new_clone_dir(path), None)["repo_path"], "d" * 40))
+
+
+def test_checkout_timeout_kills_the_whole_group(source, hanging_git, monkeypatch):
+    path, commit = source
+    clone = ia._clone_at_commit(path, "demo", ia._new_clone_dir(path), None)["repo_path"]
+    hanging_git("checkout")
+    monkeypatch.setattr(ia, "GIT_LOCAL_TIMEOUT_SECONDS", 1)
+    _timed_out_and_left_nothing(lambda: ia._checkout_commit(path, clone, commit))
+
+
+def test_head_read_timeout_kills_the_whole_group(source, root, hanging_git, monkeypatch):
+    path, _ = source
+    hanging_git("rev-parse")
+    monkeypatch.setattr(ia, "GIT_LOCAL_TIMEOUT_SECONDS", 1)
+    _timed_out_and_left_nothing(lambda: ia._clone_at_commit(path, "demo", ia._new_clone_dir(path), None))
+
+
+async def test_a_hung_fetch_times_out_and_leaves_no_dir_and_no_process(source, root, hanging_git, monkeypatch):
+    path, _ = source
+    hanging_git("fetch")
+    monkeypatch.setattr(ia, "GIT_FETCH_TIMEOUT_SECONDS", 1)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        await ia.clone_repository_activity(path, "demo", "d" * 40)
+
+    assert left(root) == [] and sleepers() == []
+
+
+async def test_a_fetch_abandoned_at_the_bound_is_killed_and_its_dir_removed(source, root, hanging_git, monkeypatch):
+    """Cancelled during a fetch with a long timeout: at the bound its group is killed, then the dir goes."""
+    path, _ = source
+    hanging_git("fetch")
+    monkeypatch.setattr(ia, "CLONE_THREAD_WAIT_SECONDS", 0.5)
+    env = ActivityEnvironment()
+
+    run = asyncio.ensure_future(env.run(ia.clone_repository_activity, path, "demo", "d" * 40))
+    while not sleepers():
+        await asyncio.sleep(0.05)
+    env.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run, 10)
+
+    assert left(root) == [] and sleepers() == []
+
+
+def test_fetch_timeout_is_below_the_clone_start_to_close():
+    """Else the server times the clone out first and the fetch's group is never killed by its timeout."""
+    from unittest.mock import AsyncMock, Mock, patch
+    from workflows.investigate_single_repo_workflow import InvestigateSingleRepoWorkflow
+    instance = InvestigateSingleRepoWorkflow()
+    instance._repo_name = "demo"
+    with patch("workflows.investigate_single_repo_workflow.workflow") as wf:
+        wf.now.return_value = Mock()
+        wf.execute_activity = AsyncMock(return_value={"repo_path": "/c", "temp_dir": "/c", "status": "success",
+                                                      "worker_task_queue": "own"})
+        wf.start_activity = wf.execute_activity
+        asyncio.run(instance._clone_repository("https://github.com/o/demo", "demo"))
+        start_to_close = wf.execute_activity.call_args.kwargs["start_to_close_timeout"].total_seconds()
+
+    assert ia.GIT_FETCH_TIMEOUT_SECONDS + ia.GIT_LOCAL_TIMEOUT_SECONDS <= start_to_close
+
+
+def test_fetch_timeout_env(monkeypatch):
+    monkeypatch.setenv("GIT_FETCH_TIMEOUT_SECONDS", "120")
+    assert ia._seconds_from_env("GIT_FETCH_TIMEOUT_SECONDS", 540) == 120
+    for bad in ("x", "0", "-5"):
+        monkeypatch.setenv("GIT_FETCH_TIMEOUT_SECONDS", bad)
+        assert ia._seconds_from_env("GIT_FETCH_TIMEOUT_SECONDS", 540) == 540
