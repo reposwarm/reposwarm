@@ -41,7 +41,7 @@ class TestAzureDevOpsCredentialHelper:
             manager = GitRepositoryManager(mock_logger)
             url = "https://dev.azure.com/org/project/_git/repo"
             creds = manager._get_credentials_for_url(url)
-            assert creds == ('', 'my-pat-token')
+            assert creds == ('pat', 'my-pat-token')
 
     def test_get_credentials_without_azure_pat(self):
         mock_logger = Mock()
@@ -65,7 +65,7 @@ class TestAzureDevOpsCredentialHelper:
             manager = GitRepositoryManager(mock_logger)
             url = "https://org.visualstudio.com/project/_git/repo"
             creds = manager._get_credentials_for_url(url)
-            assert creds == ('', 'my-pat-token')
+            assert creds == ('pat', 'my-pat-token')
 
 
 class TestAzureDevOpsRepositoryListing:

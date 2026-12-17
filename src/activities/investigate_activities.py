@@ -1571,7 +1571,7 @@ def _seconds_from_env(name: str, default: int, maximum: int) -> int:
 # The fetch of the run's commit on a re-clone; with the clone before it, also within
 # CLONE_JOB_TIMEOUT_SECONDS.
 GIT_FETCH_TIMEOUT_SECONDS = _seconds_from_env("GIT_FETCH_TIMEOUT_SECONDS", 540, 540)
-GIT_LOCAL_TIMEOUT_SECONDS = 60   # checkout, rev-parse
+GIT_LOCAL_TIMEOUT_SECONDS = 60   # checkout, rev-parse, cat-file
 async def _wait_through_cancels(job: "asyncio.Future", bound: Optional[float]) -> bool:
     """Wait for job, also through further cancels of this task. False if bound (s) passed first."""
     loop = asyncio.get_running_loop()
@@ -1638,16 +1638,28 @@ def _git_env_for(repo_url: str) -> dict:
 
 
 def _checkout_commit(repo_url: str, repo_path: str, commit: str, groups: Optional["_GitGroups"] = None) -> None:
-    """Detach the clone at commit; fetch it first if the clone lacks it. Fails the clone if it is gone."""
+    """Detach the clone at commit; fetch it first if the clone lacks it. Fails the clone if it is gone.
+
+    Every step here can reach the remote: in a partial clone (the minimal fallback's blob:none) a
+    checkout fetches the blobs it lacks. So each gets the credential env from the one rule, and
+    the checkout keeps its 60 s bound (a lazy blob fetch of a large tree can need more).
+    """
     import re
     if not re.fullmatch(r"[0-9a-f]{7,64}", commit):
         raise _non_retryable(f"Not a commit id: {commit!r}")
+    env = _git_env_for(repo_url)
     checkout = ["git", "-C", repo_path, "checkout", "-q", "--detach", commit]
-    if _run_git(checkout, GIT_LOCAL_TIMEOUT_SECONDS, groups).returncode == 0:
+    if _run_git(checkout, GIT_LOCAL_TIMEOUT_SECONDS, groups, env=env).returncode == 0:
         return
     _run_git(["git", "-C", repo_path, "fetch", "-q", "--depth", "1", "origin", commit], GIT_FETCH_TIMEOUT_SECONDS,
-             groups, env=_git_env_for(repo_url))
-    if _run_git(checkout, GIT_LOCAL_TIMEOUT_SECONDS, groups).returncode != 0:
+             groups, env=env)
+    result = _run_git(checkout, GIT_LOCAL_TIMEOUT_SECONDS, groups, env=env, text=True)
+    if result.returncode != 0:
+        # The commit is here but its checkout failed (a refused credential for a lazy blob
+        # fetch, a full disk): retryable, and not "gone". GIT_NO_LAZY_FETCH: only look locally.
+        here = ["git", "-C", repo_path, "cat-file", "-e", f"{commit}^{{commit}}"]
+        if _run_git(here, GIT_LOCAL_TIMEOUT_SECONDS, groups, env={**env, "GIT_NO_LAZY_FETCH": "1"}).returncode == 0:
+            raise Exception(f"Checkout of commit {commit} failed: {without_userinfo(result.stderr)}")
         from temporalio.exceptions import ApplicationError
         raise ApplicationError(f"Commit {commit} of {repo_name_for_log(repo_url)} is no longer in the repository; "
                                "the run cannot read the same files again", type=COMMIT_GONE, non_retryable=True)

@@ -72,6 +72,14 @@ def manager():
     'https://github.com\r/a/b.git',
     'https://github.com/a/b\x7f.git',
     'https://github.com/a/b\x00.git',
+    # Hosts outside a DNS name that a suffix rule would match: curl may decode them to another host.
+    'https://evil.example%2f.visualstudio.com/p/_git/r',
+    'https://evil.example\\.visualstudio.com/p/_git/r',
+    'https://a_b.visualstudio.com/p/_git/r',
+    # A port that does not parse.
+    'https://github.com:99999/a/b.git',
+    'https://github.com:abc/a/b.git',
+    'https://github.com:-1/a/b.git',
 ])
 def test_no_credential_for_other_hosts(manager, url):
     assert manager._get_credentials_for_url(url) is None
@@ -86,8 +94,8 @@ def test_no_credential_for_other_hosts(manager, url):
     ('https://someone@github.com/a/b.git', ('x-access-token', 'gh-FAKE')),
     ('https://gitlab.com/g/r.git', ('oauth2', 'gl-FAKE')),
     ('https://bitbucket.org/w/r.git', ('bb-user', 'bb-FAKE')),
-    ('https://dev.azure.com/o/p/_git/r', ('', 'az-FAKE')),
-    ('https://org.visualstudio.com/p/_git/r', ('', 'az-FAKE')),
+    ('https://dev.azure.com/o/p/_git/r', ('pat', 'az-FAKE')),
+    ('https://org.visualstudio.com/p/_git/r', ('pat', 'az-FAKE')),
     ('https://git-codecommit.us-east-1.amazonaws.com/v1/repos/r', ('cc-user', 'cc-FAKE')),
     ('https://git-codecommit-fips.us-gov-west-1.amazonaws.com/v1/repos/r', ('cc-user', 'cc-FAKE')),
     ('https://git-codecommit.cn-north-1.amazonaws.com.cn/v1/repos/r', ('cc-user', 'cc-FAKE')),

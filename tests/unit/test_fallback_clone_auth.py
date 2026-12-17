@@ -158,6 +158,11 @@ def test_checkout_commit_fetch_uses_the_same_rule(monkeypatch, tmp_path):
     fetches = [c for c in calls if "fetch" in c.cmd]
     assert "REPOSWARM_GIT_PASSWORD" not in fetches[0].env
     assert len(fetches) == 2 and fetches[1].env.get("REPOSWARM_GIT_PASSWORD") == TOKEN
+    # A checkout in a partial clone fetches the blobs it lacks: it needs the same env.
+    checkouts = [c for c in calls if "checkout" in c.cmd]
+    assert len(checkouts) == 4
+    assert all("REPOSWARM_GIT_PASSWORD" not in c.env for c in checkouts[:2])
+    assert all(c.env.get("REPOSWARM_GIT_PASSWORD") == TOKEN for c in checkouts[2:])
 
 
 # ---- with a real (fake) git binary: what git prints never carries the token ----
@@ -204,3 +209,154 @@ def test_activity_minimal_writes_no_token_to_git_config(tmp_path, monkeypatch):
         ia._minimal_clone_repository("https://github.com/o/r.git", str(target), logger=logging.getLogger("t"))
     config = (target / ".git" / "config").read_text()
     assert "url = https://github.com/o/r.git" in config and TOKEN not in config
+
+
+# ---- real git: a partial (minimal) clone, then a pin to an older commit, auth required ----
+
+class _AuthGitServer:
+    """Smart HTTP on 127.0.0.1 through git http-backend; every request needs x-access-token:TOKEN."""
+
+    def __init__(self, root):
+        import base64
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        self.root, self.refuse, self.requests = str(root), False, []
+        want = "Basic " + base64.b64encode(f"x-access-token:{TOKEN}".encode()).decode()
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.serve("GET")
+
+            def do_POST(self):
+                self.serve("POST")
+
+            def serve(self, method):
+                path, _, query = self.path.partition("?")
+                ok = self.headers.get("Authorization") == want and not server.refuse
+                server.requests.append((method, path, ok))
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0)) if method == "POST" else b""
+                if not ok:
+                    self.send_response(401)
+                    self.send_header("WWW-Authenticate", 'Basic realm="t"')
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                env = {"PATH": os.environ["PATH"], "GIT_PROJECT_ROOT": server.root, "GIT_HTTP_EXPORT_ALL": "1",
+                       "PATH_INFO": path, "QUERY_STRING": query, "REQUEST_METHOD": method,
+                       "CONTENT_TYPE": self.headers.get("Content-Type", ""), "CONTENT_LENGTH": str(len(body)),
+                       "GIT_PROTOCOL": self.headers.get("Git-Protocol", "")}
+                out = subprocess.run(["git", "http-backend"], input=body, env=env, capture_output=True).stdout
+                head, _, payload = out.partition(b"\r\n\r\n")
+                status, headers = 200, []
+                for line in head.decode().split("\r\n"):
+                    name, _, value = line.partition(": ")
+                    if name.lower() == "status":
+                        status = int(value.split()[0])
+                    elif name:
+                        headers.append((name, value))
+                self.send_response(status)
+                for name, value in headers:
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.origin = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+@pytest.fixture
+def private_repo(tmp_path, monkeypatch):
+    """A private repo with two commits on a local auth server, and _git_env_for giving its helper.
+
+    The one rule gives credentials to https hosts only; this server is plain http on loopback, so
+    the env is built the same way (gm._HELPER, scoped to the server's origin) by hand.
+    """
+    def git(*args, cwd):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, check=True,
+                              capture_output=True, text=True).stdout.strip()
+    work = tmp_path / "work"
+    work.mkdir()
+    git("init", "-q", "-b", "main", cwd=work)
+    (work / "README.md").write_text("one\n")
+    git("add", ".", cwd=work)
+    git("commit", "-qm", "one", cwd=work)
+    old = git("rev-parse", "HEAD", cwd=work)
+    (work / "README.md").write_text("two\n")
+    git("commit", "-qam", "two", cwd=work)
+    srv = tmp_path / "srv"
+    srv.mkdir()
+    git("clone", "-q", "--bare", str(work), str(srv / "r.git"), cwd=tmp_path)
+    git("config", "uploadpack.allowFilter", "true", cwd=srv / "r.git")
+    git("config", "uploadpack.allowAnySHA1InWant", "true", cwd=srv / "r.git")
+    server = _AuthGitServer(srv)
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    key = f"credential.{server.origin}.helper"
+    auth = {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": key, "GIT_CONFIG_VALUE_0": "",
+            "GIT_CONFIG_KEY_1": key, "GIT_CONFIG_VALUE_1": gm._HELPER,
+            gm._ENV_USER: "x-access-token", gm._ENV_PASS: TOKEN}
+    monkeypatch.setattr(ia, "_git_env_for", lambda url: {**os.environ, **auth})
+    yield SimpleNamespace(url=f"{server.origin}/r.git", old=old, server=server)
+    server.close()
+
+
+def test_pin_to_an_older_commit_after_a_minimal_clone_of_a_private_repo(private_repo, tmp_path):
+    target = tmp_path / "m"
+    ia._minimal_clone_repository(private_repo.url, str(target), logger=logging.getLogger("t"))
+    assert (target / "README.md").read_text() == "two\n"
+    assert subprocess.run(["git", "-C", str(target), "config", "remote.origin.partialclonefilter"],
+                          capture_output=True, text=True).stdout.strip() == "blob:none"
+    ia._checkout_commit(private_repo.url, str(target), private_repo.old)
+    assert (target / "README.md").read_text() == "one\n"
+
+
+def test_a_refused_lazy_fetch_at_checkout_is_not_reported_as_commit_gone(private_repo, tmp_path):
+    """The commit is here (fetched, without its blobs), then the server refuses the checkout's blob
+    fetch: a retryable error that names the checkout, not CommitGone."""
+    target = tmp_path / "m"
+    ia._minimal_clone_repository(private_repo.url, str(target), logger=logging.getLogger("t"))
+    subprocess.run(["git", "-C", str(target), "fetch", "-q", "--depth", "1", "origin", private_repo.old], check=True,
+                   env=ia._git_env_for(private_repo.url), capture_output=True)
+    private_repo.server.refuse = True
+    with pytest.raises(Exception) as error:
+        ia._checkout_commit(private_repo.url, str(target), private_repo.old)
+    assert type(error.value) is Exception
+    assert str(error.value).startswith(f"Checkout of commit {private_repo.old} failed:")
+    assert TOKEN not in str(error.value)
+
+
+def test_a_commit_that_is_not_there_is_still_commit_gone(private_repo, tmp_path):
+    from temporalio.exceptions import ApplicationError
+    target = tmp_path / "m"
+    ia._minimal_clone_repository(private_repo.url, str(target), logger=logging.getLogger("t"))
+    with pytest.raises(ApplicationError) as error:
+        ia._checkout_commit(private_repo.url, str(target), "d" * 40)
+    assert error.value.type == ia.COMMIT_GONE
+
+
+# ---- real git: what the Azure DevOps credential gives git (git credential fill, no network) ----
+
+def test_git_takes_the_azure_devops_credential(monkeypatch, tmp_path):
+    monkeypatch.setenv("AZURE_DEVOPS_PAT", "az-FAKE-core22")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+    url = "https://dev.azure.com/o/p/_git/r"
+    env = {**os.environ, **gm.GitRepositoryManager(logging.getLogger("t"))._git_auth_env(url)}
+    out = subprocess.run(["git", "credential", "fill"], input=f"url={url}\n\n", env=env, capture_output=True,
+                         text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    fields = dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
+    assert fields["host"] == "dev.azure.com" and fields["username"] and fields["password"] == "az-FAKE-core22"

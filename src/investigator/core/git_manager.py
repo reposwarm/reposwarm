@@ -198,7 +198,8 @@ class GitRepositoryManager:
                 return (self.bitbucket_username, self.bitbucket_app_password)
         elif provider == 'azure':
             if self.azure_devops_pat:
-                return ('', self.azure_devops_pat)
+                # Azure ignores the user name of a PAT, but git sends nothing with an empty one.
+                return ('pat', self.azure_devops_pat)
         return None
 
     def _git_auth_env(self, repo_url: str) -> dict:
