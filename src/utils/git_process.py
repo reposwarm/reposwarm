@@ -160,30 +160,32 @@ def _run_git(cmd: list, timeout: float, groups: Optional[_GitGroups] = None, env
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
-# ANSI escape sequences (CSI, OSC, other ESC forms) and control bytes other than tab and line feed:
-# removed before masking, so a token split by one of them is joined again. Each form is at most
-# _ANSI_MAX_LEN chars (a longer one is removed in part), so the scrub window can bound it.
-_ANSI_RUN = 256
-_ANSI_MAX_LEN = 2 * _ANSI_RUN + 3
-_ANSI = re.compile(rf"[\x9b\udc9b][0-?]{{0,{_ANSI_RUN}}}[ -/]{{0,{_ANSI_RUN}}}[@-~]"  # 8-bit CSI (text, or a non-UTF-8 byte)
-                   rf"|\x1b(?:\[[0-?]{{0,{_ANSI_RUN}}}[ -/]{{0,{_ANSI_RUN}}}[@-~]"  # CSI, any parameter bytes
-                   rf"|[\]PX^_][^\x07\x1b]{{0,{_ANSI_RUN}}}(?:\x07|\x1b\\)?"     # OSC, DCS, SOS, PM, APC strings
-                   rf"|[ -/]{{1,{_ANSI_RUN}}}[0-~]"                                # nF: charset `(B`, `#8`
-                   r"|[0-~])?")                                                   # any other two-byte form
+# ANSI escape sequences (CSI, OSC, other ESC forms), each removed whole, any length: a CSI to its
+# final byte, a string (OSC, DCS, SOS, PM, APC) to BEL, ESC or the text's end, an nF run to its final
+# byte, any other ESC with the char after it. Only on the texts the patterns are matched on.
+_ANSI = re.compile(r"[\x9b\udc9b][0-?]*[ -/]*[@-~]"          # 8-bit CSI (as text, or a byte that is not UTF-8)
+                   r"|\x1b(?:\[[0-?]*[ -/]*[@-~]"          # CSI, any parameter bytes
+                   r"|[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)?"  # OSC, DCS, SOS, PM, APC strings
+                   r"|[ -/]+[0-~]"                         # nF: charset `(B`, `#8`
+                   r"|[0-~])?")                            # any other two-byte form
+# What a form cut by the window start can leave at the window's start: the rest of a CSI or nF.
+_CUT_FORM_REST = re.compile(r"\[?[0-?]*[ -/]*[0-~]")  # the `[` too, when only the ESC was cut
 # C0 (not tab or line feed), DEL, C1 (U+0080-U+009F, NEL among them) and the Unicode line and
 # paragraph separators (str.splitlines splits on them).
 _CONTROL_CHARS = [chr(c) for c in (*range(0x00, 0x09), *range(0x0b, 0x20), *range(0x7f, 0xa0), 0x2028, 0x2029,
                                     *range(0xdc80, 0xdca0))]  # the last: C1 bytes that are not UTF-8
 _DROP_CONTROL = {ord(c): None for c in _CONTROL_CHARS}
 # The chars that start or end an escape sequence: kept in the shown text until the end (so removing a
-# sequence never eats a char of the text), removed in both texts the patterns are matched on.
+# sequence never swallows text there), removed in all three texts the patterns are matched on.
 _INTRODUCERS = "\x07\x1b\x9b\udc9b"
 _DROP_CONTROL_BUT_INTRODUCERS = {k: v for k, v in _DROP_CONTROL.items() if chr(k) not in _INTRODUCERS}
 _DROP_INTRODUCERS = {ord(c): None for c in _INTRODUCERS}
-# For matching only: a two-byte form `ESC x` drops just the ESC when x could be a char of a secret
-# (a letter, digit or one of `+/=_%-`), so it never eats one; the shown text keeps x anyway.
-_ANSI_OR_INTRODUCER = re.compile(_ANSI.pattern.replace("|[0-~])?", "|(?![0-9A-Za-z+/=_%-])[0-~])?")
-                                 + "|[" + _INTRODUCERS + "]")
+# The three matching texts: every form removed whole (the round-2 order); the same, but a two-byte
+# `ESC x` keeps x when x could be a char of a secret (a letter, digit or one of `+/=_%-`), so `ESC`
+# before a token never eats its first char; and only the introducers removed.
+_ANSI_OR_INTRODUCER = re.compile(_ANSI.pattern + "|[" + _INTRODUCERS + "]")
+_ANSI_KEEPING_TOKEN_CHARS = re.compile(_ANSI.pattern.replace("|[0-~])?", "|(?![0-9A-Za-z+/=_%-])[0-~])?")
+                                       + "|[" + _INTRODUCERS + "]")
 _INTRODUCER = re.compile("[" + _INTRODUCERS + "]")
 # Between two characters of a secret, a line break (and git's `remote:` prefix of the next line,
 # with up to _GAP_SPACES spaces or tabs: git pads server lines) is skipped, so a token split
@@ -263,7 +265,9 @@ def _secret_patterns(env: dict, cmd) -> list:
     patterns += [(_GAP.join(map(re.escape, t)), _starts(t, False)) for t in sorted(texts, key=len, reverse=True)]
     # reach: the longest text any pattern can match.
     reach = max([_percent_reach(s) for s in secrets] + [len(t) + (len(t) - 1) * _GAP_MAX_LEN for t in texts] + [0])
-    return [(re.compile(p), starts) for p, starts in patterns], reach
+    # The SF-A rule below needs to know whether a secret could run on into git's own line words.
+    words = any(w in x.lower() for x in secrets | texts for w in ("fatal", "error"))
+    return [(re.compile(p), starts) for p, starts in patterns], reach, words
 
 
 def _starts(secret: str, percent: bool) -> set:
@@ -325,23 +329,32 @@ def _safe_stderr(err, env: dict, cmd=None):
     its bits), base64 runs shorter than _B64_MIN_CORE.
 
     Texts. Control chars (C0 but tab and line feed, DEL, C1, U+2028/9) other than the escape
-    introducers (BEL, ESC, 8-bit CSI) are removed: the shown text, t0. The patterns run on two texts
-    made from t0: t1 without ANSI escapes and introducers, t2 without introducers only (so a removed
-    sequence that would eat a char of a secret, such as `ESC` before a token, does not hide it). Their
-    match spans are mapped back to t0 and joined, so masking one secret never breaks the match of
-    another. Escape sequences are not removed from the shown text (only their introducers are, at the
-    end), so a sequence never swallows text, a sign line included.
+    introducers (BEL, ESC, 8-bit CSI) are removed: the shown text, t0. The patterns run on three texts
+    made from t0, and their match spans are mapped back to t0 and joined (so masking one secret never
+    breaks the match of another):
+    - every escape form removed whole, any length (_ANSI: a CSI to its final byte, a string to BEL,
+      ESC or the end, `ESC x` with x), then the introducers: the round-2 order;
+    - the same, but `ESC x` keeps x when x could be a char of a secret (`ESC` right before a token);
+    - only the introducers removed (an escape whose last char is the secret's next char).
+    Escape bodies are not removed from the shown text (only the introducers are, at the end), so an
+    escape never swallows text there, a sign line included.
 
     Cost is bounded by the kept size, not by what a server sends: only a tail window is read.
-    - reach: the longest text any secret pattern can match. A match that starts before the window
-      ends before index reach + 4 of t2 (4: a UTF-8 char the byte slice cut) and before index
-      reach + _ANSI_MAX_LEN + 4 of t1 (an ANSI form cut at the window start); start = the later of
-      those two indexes mapped to t0. Nothing before start is kept, so a match that reaches the kept
-      text lies wholly in the window and is masked there.
-    - The window is the last start + GIT_STDERR_KEEP_CHARS + 64 units of err (bytes or chars) at
-      first. If less than GIT_STDERR_KEEP_CHARS of t0 lies after start, it grows 4x, up to
-      _WINDOW_MAX; past that fewer chars are kept (nothing, when 256 KB are only escape or control
-      text).
+    - reach: the longest text any secret pattern can match.
+    - When the window cuts err, a zone at its start is dropped: the rest of a CSI or nF form
+      (_CUT_FORM_REST), and all up to the window's first BEL or ESC (a cut OSC/DCS string runs to
+      there). After the zone, each matching text reads as it would
+      in the whole err. A match that began earlier ends within reach + 4 chars (4: a UTF-8 char the
+      byte slice cut) of the zone's end in each matching text; start = the latest of those points
+      in t0. Nothing before start is kept.
+    - The window is the last reach + GIT_STDERR_KEEP_CHARS + 72 units of err (bytes or chars) at
+      first. If less than GIT_STDERR_KEEP_CHARS of t0 lies after start, it grows 4x (straight to
+      _WINDOW_MAX when nothing is kept), up to _WINDOW_MAX.
+    - At the cap, with less than GIT_STDERR_KEEP_CHARS after start (the window is mostly escape or
+      control text, or the zone took most of it): when no secret form holds `fatal` or `error`, the
+      kept text starts at the first line of git's own that starts with `fatal: ` or `error: `, if
+      that is earlier (a match runs past a line break only into chars of the secret). Otherwise fewer
+      chars are kept, maybe none.
     - When the kept text does not begin at a line start, its first (partial) line follows the cut
       notice on the same line, masked up to its last `@` (the head of a cut password): it never
       starts a line, so it cannot pose as one of git's own `fatal:` lines.
@@ -350,24 +363,40 @@ def _safe_stderr(err, env: dict, cmd=None):
     if not err:
         return err
     raw = isinstance(err, bytes)
-    patterns, reach = _secret_patterns(env, cmd)
-    size = reach + _ANSI_MAX_LEN + 8 + GIT_STDERR_KEEP_CHARS + 64
+    patterns, reach, words = _secret_patterns(env, cmd)
+    size = reach + 8 + GIT_STDERR_KEEP_CHARS + 64
     while True:
         cut = len(err) > size
         piece = err[-size:] if cut else err
         t0 = (piece.decode("utf-8", "surrogateescape") if raw else piece).translate(_DROP_CONTROL_BUT_INTRODUCERS)
-        has_esc = any(c in t0 for c in _INTRODUCERS)
-        if has_esc:
-            texts = [_strip(t0, _ANSI_OR_INTRODUCER), _strip(t0, _INTRODUCER)]
-        else:
-            texts = [(t0, [0], [0])]
+        if cut:
+            # The zone a form cut by the window start can reach: the rest of a CSI or nF at the very
+            # start, and, since a cut OSC/DCS/PM/APC body runs to the first BEL or ESC (as in _ANSI),
+            # all up to the first BEL or ESC. Not kept, not matched on; matches across its end are
+            # handled by `start`.
+            m = _CUT_FORM_REST.match(t0)
+            zone = m.end() if m else 0
+            first = min((i for i in (t0.find(c, zone) for c in "\x07\x1b") if i >= 0), default=-1)
+            if first >= 0:
+                zone = first
+            t0 = t0[zone:]
+        texts = [_strip(t0, _ANSI_OR_INTRODUCER), _strip(t0, _ANSI_KEEPING_TOKEN_CHARS), _strip(t0, _INTRODUCER)]
         start = 0
         if cut:
-            start = max(_back(reach + 4 + (_ANSI_MAX_LEN if k == 0 and has_esc else 0), r, src, len(t0))
-                        for k, (_, r, src) in enumerate(texts))
+            # A match that began before the zone's end ends within reach + 4 chars of it in each
+            # matching text (4: a UTF-8 char the byte slice cut); nothing before that is kept.
+            start = max(_back(reach + 4, r, src, len(t0)) for _, r, src in texts)
         if not cut or len(t0) - start >= GIT_STDERR_KEEP_CHARS or size >= _WINDOW_MAX:
             break
-        size = min(size * 4, _WINDOW_MAX)
+        # Nothing kept at all (the window is all escape or control text): go to the cap at once.
+        size = _WINDOW_MAX if len(t0) <= start else min(size * 4, _WINDOW_MAX)
+    if cut and len(t0) - start < GIT_STDERR_KEEP_CHARS and not words:
+        # SF-A: the window is at its cap and holds little but escape or control text. A match can only
+        # run past a line break into the next line's text, so if no secret holds `fatal` or `error`,
+        # none runs into a line of git's own that starts with `fatal: ` or `error: `: keep from there.
+        line = re.search(r"\n(?:fatal|error): ", t0)
+        if line and line.start() + 1 < start:
+            start = line.start() + 1
 
     def spans(t: str) -> list:
         found = []

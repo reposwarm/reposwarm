@@ -694,8 +694,8 @@ R3_ENV = {"GITLAB_TOKEN": TOK, "GITHUB_TOKEN": "ghp_FAKE" + "A" * 32, "BITBUCKET
 
 
 def _window_start(text, env, cmd=None):
-    _, reach = gp._secret_patterns(env, cmd)
-    drop = reach + gp._ANSI_MAX_LEN + 4
+    _, reach, _ = gp._secret_patterns(env, cmd)
+    drop = reach + 4
     return len(text) - (drop + gp.GIT_STDERR_KEEP_CHARS + 64), drop
 
 
@@ -825,7 +825,7 @@ def test_a_whole_first_kept_line_keeps_its_sign():
 def test_a_secret_across_the_kept_start_when_cleaning_shrank_the_window():
     """The window grew to its cap and cleaned to just over `start`: a token across `start` is masked whole."""
     env = {"GITHUB_TOKEN": HT}
-    _, reach = gp._secret_patterns(env, None)
+    _, reach, _ = gp._secret_patterns(env, None)
     start = reach + 4
     body = "y" * (start - 10) + HT + "z" * 80 + "\n"
     out = gp._safe_stderr("\x00" * 400_000 + body, env)
@@ -850,8 +850,8 @@ def test_a_token_split_by_an_esc_letter_and_a_csi_is_masked():
 
 def test_a_match_across_start_never_lets_a_server_line_start_a_line():
     env = {"GITHUB_TOKEN": HT}
-    _, reach = gp._secret_patterns(env, None)
-    size = reach + gp._ANSI_MAX_LEN + 8 + gp.GIT_STDERR_KEEP_CHARS + 64
+    _, reach, _ = gp._secret_patterns(env, None)
+    size = reach + 8 + gp.GIT_STDERR_KEEP_CHARS + 64
     start = reach + 4
     seg = "remote: " + HT[:8] + "\n" + "remote: " + HT[8:]
     win = "y" * (start - 17 - 1) + "\n" + seg + f"fatal: not our ref {GC}\n" + ("remote: " + HT + "\n") * 16
@@ -867,8 +867,8 @@ def test_a_wide_gapped_form_across_the_window_start_never_shows():
     said = gap.join("%" + gap + f"{b:02X}"[0] + gap + f"{b:02X}"[1] for b in HT.encode())
     env = {"GITHUB_TOKEN": HT}
     tail = "fatal: the tail line\n" * 300
-    _, reach = gp._secret_patterns(env, None)
-    size = reach + gp._ANSI_MAX_LEN + 8 + gp.GIT_STDERR_KEEP_CHARS + 64
+    _, reach, _ = gp._secret_patterns(env, None)
+    size = reach + 8 + gp.GIT_STDERR_KEEP_CHARS + 64
     for into in (10, len(said) // 3, len(said) // 2, len(said) - 2000):
         # `said` begins `len(said) - into` chars before the window start (the window is counted from the end)
         text = "y" * (10**6 - (len(said) - into)) + said + "y" * (size - into - len(tail)) + tail
@@ -876,6 +876,126 @@ def test_a_wide_gapped_form_across_the_window_start_never_shows():
         enc = "".join(f"%{b:02X}" for b in HT.encode())
         for i in range(0, len(enc) - 6, 3):
             assert enc[i:i + 6] not in out, (into, enc[i:i + 6])
+
+
+# --- round 4: escapes removed whole on the matching texts; the zone a cut form can reach; SF-A ------
+
+R4T = "ghp_FAKE0123456789abcdefghijklmnopqrstuv"
+R4F = "fatal: unable to access 'https://h/o/r/': The requested URL returned error: 500\n"
+_A4, _B4 = R4T[:20], R4T[20:]
+R4_SHAPES = {
+    "csi_256_params": _A4 + "\x1b[" + "1" * 256 + "m" + _B4, "csi_300_params": _A4 + "\x1b[" + "1;" * 150 + "m" + _B4,
+    "csi_300_inter": _A4 + "\x1b[1" + " " * 300 + "m" + _B4, "csi_20_params": _A4 + "\x1b[" + "1" * 20 + "m" + _B4,
+    "osc_300_bel": _A4 + "\x1b]" + "x" * 300 + "\x07" + _B4, "osc_200_bel": _A4 + "\x1b]" + "x" * 200 + "\x07" + _B4,
+    "dcs_300_st": _A4 + "\x1bP" + "q" * 300 + "\x1b\\" + _B4, "nf_300": _A4 + "\x1b" + " " * 300 + "B" + _B4,
+    "esc_Q": _A4 + "\x1bQ" + _B4, "esc_c": _A4 + "\x1bc" + _B4, "esc_7": _A4 + "\x1b7" + _B4, "esc_eq": _A4 + "\x1b=" + _B4,
+    "esc_F_of_token": R4T.replace("F", "\x1bF", 1), "c1_csi_x": _A4 + "\x9bx" + _B4, "reset": _A4 + "\x1b[0m" + _B4,
+    "inside_osc": "\x1b]0;" + R4T + "\x07", "inside_osc_300": "\x1b]0;" + "y" * 300 + R4T + "\x07",
+    "esc_before": "\x1b" + R4T, "esc_F_and_reset": R4T[:4] + "\x1bF" + R4T[5:12] + "\x1b[0m" + R4T[12:],
+}
+
+
+@pytest.mark.parametrize("shape", sorted(R4_SHAPES))
+@pytest.mark.parametrize("as_bytes", [False, True])
+def test_every_escape_shape_inside_a_token_is_masked(shape, as_bytes):
+    """The re-test's escape shapes (c83bef3 masked all; 7e776ef showed both halves of several)."""
+    text = "remote: " + R4_SHAPES[shape] + "\n" + R4F
+    out = gp._safe_stderr(text.encode("utf-8", "surrogateescape") if as_bytes else text, {"GITHUB_TOKEN": R4T})
+    out = out.decode("utf-8", "surrogateescape") if as_bytes else out
+    for half in (_A4, _B4):
+        assert half[:12] not in out and half[-12:] not in out, (shape, out[:200])
+
+
+def _r4_size(env):
+    _, reach, _ = gp._secret_patterns(env, None)
+    return reach + 8 + gp.GIT_STDERR_KEEP_CHARS + 64
+
+
+def test_a_longest_gapped_form_across_the_window_start_never_shows():
+    """The re-test's kill.py R1: a %-form with a 64-space `remote:` gap at every step (as long as a match
+    can be) cut by the window start at many points, with NULs to set the kept size."""
+    import re as _re
+    env = {"GITHUB_TOKEN": R4T}
+    size = _r4_size(env)
+    gap = "\nremote:" + " " * 64
+    form = gap.join("%" + gap + f"{b:02X}"[0] + gap + f"{b:02X}"[1] for b in R4T.encode())
+    pct = "".join("%%%02X" % b for b in R4T.encode())
+    norm = _re.compile(r"\nremote:[ \t]*|\n")
+    fatal = R4F.encode()
+    for cut_at in range(1, len(form), 211):
+        for nul in range(0, 9000, 450):
+            tail = form[cut_at:].encode()
+            fill = size - len(tail) - len(fatal)
+            if fill - nul < 1:
+                continue
+            data = b"x" * 3000 + form[:cut_at].encode() + tail + b"\0" * nul + b"z" * (fill - nul) + fatal
+            out = norm.sub("", gp._safe_stderr(data, env).decode())
+            assert not any(pct[-k:] in out for k in range(4, len(pct) + 1)), (cut_at, nul)
+
+
+@pytest.mark.parametrize("extra_esc", [False, True])
+def test_a_csi_cut_by_the_window_start_inside_a_gapped_form_never_shows(extra_esc):
+    """The re-test's w12.py: a long CSI after the form's first `%`, cut by the window start; the window
+    holds no other escape (or one more)."""
+    import re as _re
+    env = {"GITHUB_TOKEN": R4T}
+    size = _r4_size(env)
+    gap = "\nremote:" + " " * 64
+    form = gap.join("%" + gap + f"{b:02X}"[0] + gap + f"{b:02X}"[1] for b in R4T.encode())
+    csi = "\x1b[" + "0" * 256 + " " * 256 + "m"
+    pct = "".join("%%%02X" % b for b in R4T.encode())
+    norm = _re.compile(r"\nremote:[ \t]*|\n")
+    for nul in range(0, 1200, 25):
+        body = "[" + csi[2:] + form[1:]
+        fill = size - len(body) - len(R4F)
+        if fill - nul < 1:
+            continue
+        tail = body + "\0" * nul + ("\x1b[0m" + "z" * (fill - nul - 4) if extra_esc else "z" * (fill - nul)) + R4F
+        data = ("remote: x\n" * 50 + "%" + "\x1b" + tail).encode()
+        assert data[-size:].startswith(b"[0")
+        out = norm.sub("", gp._safe_stderr(data, env).decode("utf-8", "surrogateescape"))
+        assert not any(pct[-k:] in out for k in range(3, len(pct) + 1)), nul
+
+
+@pytest.mark.parametrize("short_tail", [False, True])
+def test_a_token_split_by_a_cut_osc_string_across_the_window_start_never_shows(short_tail):
+    """`ESC]` before the window start, its body (longer than reach) across it, BEL, then the token's
+    second half: the whole err removes the string and joins the halves; the window drops the zone
+    up to the first escape starter. With a short tail, more than reach chars of the cut body lie in
+    the window, so without that zone `start` would land in the body and keep the second half."""
+    env = {"GITHUB_TOKEN": R4T}
+    size = _r4_size(env)
+    lines = (gp.GIT_STDERR_KEEP_CHARS - 20 - len(R4F) - len(_B4) - 2) // 10 if short_tail else 600
+    tail = "\x07" + _B4 + "\n" + "remote: z\n" * lines + R4F
+    body_in_window = size - len(tail)
+    data = "remote: " + _A4 + "\x1b]" + "o" * 5000 + "o" * body_in_window + tail
+    out = gp._safe_stderr(data, env)
+    assert _B4[:12] not in out and _B4[-12:] not in out, out[:200]
+
+
+@pytest.mark.parametrize("filler", ["\x00", "\x1b]" + "o" * 1000 + "\x07", "\x1b[31m\x1b[0m", "\x1b"])
+def test_git_s_own_last_lines_survive_a_window_of_escape_or_control_text(filler):
+    """SF-A: 300 KB of escape or control text before git's gone line: the line is kept, CommitGone holds."""
+    gone = f"fatal: remote error: upload-pack: not our ref {GC}\n"
+    pad = (filler * (300_000 // len(filler) + 1))[:300_000]
+    out = gp._safe_stderr(("remote: x" + pad + "\n" + gone).encode(), {"GITHUB_TOKEN": R4T}).decode()
+    assert gone.strip() in out and ia._commit_gone(subprocess.CompletedProcess([], 128, "", out), GC), out[-200:]
+
+
+def test_the_window_grows_to_its_256_kb_cap_to_keep_the_full_kept_size():
+    """Git's earlier lines, then 150 KB of NUL, then a few lines: the window grows past the NUL run
+    to the earlier lines, so the full kept size is shown (a 32 KB cap would keep only the last lines)."""
+    early = "".join(f"remote: early line {i:05d}\n" for i in range(400))
+    out = gp._safe_stderr((early + "\x00" * 150_000 + "fatal: the last line\n").encode(), {"GITHUB_TOKEN": R4T}).decode()
+    assert "fatal: the last line" in out and len(out) >= gp.GIT_STDERR_KEEP_CHARS, len(out)
+
+
+def test_the_sf_a_rule_is_off_when_a_secret_holds_fatal():
+    """A secret that holds `fatal` could run on into git's line: then the rule keeps nothing."""
+    secret = "ab-fatal-FAKE-token-0099"
+    gone = f"fatal: remote error: upload-pack: not our ref {GC}\n"
+    out = gp._safe_stderr(("remote: x" + "\x00" * 300_000 + "\n" + gone).encode(), {"GITHUB_TOKEN": secret}).decode()
+    assert "not our ref" not in out, out[-200:]
 
 
 def test_the_url_safe_base64_of_a_secret_is_masked():
