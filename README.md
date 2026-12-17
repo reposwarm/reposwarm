@@ -42,7 +42,7 @@ Generated findings need human review.
   <a href="#contributing">Contributing</a>
 </p>
 
-> **📦 Previously `loki-bedlam/repo-swarm`. Moved to the [RepoSwarm organization](https://github.com/reposwarm). Old URLs redirect automatically.**
+> **📦 Previously `loki-bedlam/repo-swarm`. Moved to the [RepoSwarm organization](https://github.com/reposwarm). The old URL now leads to the archived copy, [`reposwarm/reposwarm-old`](https://github.com/reposwarm/reposwarm-old), not to this repo.**
 
 ---
 
@@ -83,8 +83,9 @@ On Bedrock a plain model ID, or a `us.` profile ID, becomes the same model's inf
 | region | profile used |
 |---|---|
 | US regions, GovCloud, China, ISO, EUSC (`eusc-*`), no region | `us.` (unchanged) |
-| EU regions | `eu.` (Fable 5.2: `global.`) |
-| `ap-southeast-2` | `au.` (Fable 5.2: `global.`) |
+| EU regions | `eu.` (models with no `eu.` profile, today the Fable models: `global.`) |
+| `ap-southeast-2` | `au.` (models with no `au.` profile, today the Fable models and Opus 4.5: `global.`) |
+| `ap-south-1` | `in.` where it exists, else `global.` |
 | `ap-northeast-1`, `ap-northeast-3` | `jp.` where it exists, else `global.` |
 | `ca-central-1` | `us.` (unchanged: those profiles exist there) |
 | other commercial regions | `global.` |
@@ -133,7 +134,7 @@ Check out [RepoSwarm's self-analysis](https://github.com/royosherove/repo-swarm-
   <img src="assets/architecture.png" alt="RepoSwarm Architecture" width="100%">
 </p>
 
-**Pipeline:** Cache check → Clone → Type detection → Structure analysis → Prompt selection → AI analysis → Store results → Cleanup
+**Pipeline:** Health check → Clone → Load prompts (for the repo's given type, else `generic`) → Cache check (stops here when nothing changed) → Structure analysis → Dependencies → AI analysis (one call per prompt) → Write the arch file → Push to the arch hub → Save metadata → Cleanup
 
 ---
 
