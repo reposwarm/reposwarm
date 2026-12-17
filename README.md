@@ -42,7 +42,7 @@ Generated findings need human review.
   <a href="#contributing">Contributing</a>
 </p>
 
-> **📦 Previously `loki-bedlam/repo-swarm`. Moved to the [RepoSwarm organization](https://github.com/reposwarm). Old URLs redirect automatically.**
+> **📦 Previously `loki-bedlam/repo-swarm`. Moved to the [RepoSwarm organization](https://github.com/reposwarm). The old URL now leads to the archived copy, [`reposwarm/reposwarm-old`](https://github.com/reposwarm/reposwarm-old), not to this repo.**
 
 ---
 
@@ -134,7 +134,7 @@ Check out [RepoSwarm's self-analysis](https://github.com/royosherove/repo-swarm-
   <img src="assets/architecture.png" alt="RepoSwarm Architecture" width="100%">
 </p>
 
-**Pipeline:** Cache check → Clone → Type detection → Structure analysis → Prompt selection → AI analysis → Store results → Cleanup
+**Pipeline:** Health check → Clone → Load prompts (for the repo's given type, else `generic`) → Cache check (stops here when nothing changed) → Structure analysis → Dependencies → AI analysis (one call per prompt) → Write the arch file → Push to the arch hub → Save metadata → Cleanup
 
 ---
 
