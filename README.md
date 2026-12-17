@@ -269,7 +269,7 @@ Each analysis section sends the model the repository's file tree **and the text 
 | 🧠 [**reposwarm-askbox**](https://github.com/reposwarm/reposwarm-askbox) | AI agent for querying architecture docs | `docker pull ghcr.io/reposwarm/askbox:latest` |
 | 📋 [**sample-results-hub**](https://github.com/royosherove/repo-swarm-sample-results-hub) | Example output — generated `.arch.md` files | — |
 
-All Docker images are multi-arch (`linux/amd64` + `linux/arm64`) and published automatically on every push to `main`.
+All Docker images are multi-arch (`linux/amd64` + `linux/arm64`) and published automatically on every push to `main` that changes code (a change to docs alone publishes nothing).
 
 ---
 
