@@ -65,8 +65,12 @@ class GitRepositoryManager:
 
         Only https gets credentials (no tokens in clear text, none for ssh,
         scp-style or local paths). Hosts with characters outside a DNS name
-        are refused so that Python and git cannot disagree about the host.
+        are refused so that Python and git cannot disagree about the host;
+        so is a URL with a control character anywhere (a tab, a newline), which
+        urlparse may silently drop and git would not.
         """
+        if not url or any(c < ' ' or c == '\x7f' for c in url):
+            return None
         try:
             parsed = urlparse(url or '')
             host = parsed.hostname
@@ -194,7 +198,8 @@ class GitRepositoryManager:
                 return (self.bitbucket_username, self.bitbucket_app_password)
         elif provider == 'azure':
             if self.azure_devops_pat:
-                return ('', self.azure_devops_pat)
+                # Azure ignores the user name of a PAT, but git sends nothing with an empty one.
+                return ('pat', self.azure_devops_pat)
         return None
 
     def _git_auth_env(self, repo_url: str) -> dict:
@@ -374,7 +379,7 @@ class GitRepositoryManager:
             '--depth', '1',
             '--single-branch',
             '--no-tags',
-            repo_location,
+            '--', repo_location,
             target_dir
         ]
         
@@ -414,7 +419,7 @@ class GitRepositoryManager:
             
             safe_url = self._sanitize_url_for_logging(repo_location)
             self.logger.debug(f"Adding remote origin: {safe_url}")
-            self._git(git_c + ['remote', 'add', 'origin', repo_location], 60)
+            self._git(git_c + ['remote', 'add', '--', 'origin', repo_location], 60)
             
             # Configure git to minimize memory usage
             self._git(git_c + ['config', 'core.compression', '0'], 60)
