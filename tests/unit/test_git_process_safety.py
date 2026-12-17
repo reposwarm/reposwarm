@@ -74,10 +74,11 @@ def test_a_kill_landing_after_git_was_reaped_sends_no_signal(pids, killpg_calls,
     assert killpg_calls == []
 
 
-def test_an_error_after_git_was_reaped_sends_no_signal(pids, killpg_calls):
-    """communicate() raises after its wait() (output that is not UTF-8): the except path sends nothing."""
-    with pytest.raises(UnicodeDecodeError):
-        git_process._run_git(sh(pids, r"printf '\377\376'"), 10, text=True)
+def test_output_that_is_not_utf8_neither_raises_nor_signals(pids, killpg_calls):
+    """Text mode decodes with errors="replace" (CORE-23): bytes that are not UTF-8 never raise
+    UnicodeDecodeError (before, communicate() raised after its wait()), and nothing is signalled."""
+    result = git_process._run_git(sh(pids, r"printf '\377\376'"), 10, text=True)
+    assert result.stdout == "\ufffd\ufffd"
     assert killpg_calls == []
 
 
@@ -225,7 +226,7 @@ def fake_git(tmp_path, monkeypatch, pids):
 def test_the_first_clone_reads_git_auth_failure_on_any_locale(tmp_path, fake_git):
     fake_git.setenv("LC_ALL", "de_DE.UTF-8")
     manager = git_manager.GitRepositoryManager(__import__("logging").getLogger("t"))
-    with pytest.raises(Exception, match="Authentication failed for unknown. Check credentials"):
+    with pytest.raises(Exception, match=r"the worker has none for this host .* \(git: fatal: Authentication failed"):
         manager._clone_repository("https://git.example.invalid/o/r.git", str(tmp_path / "c"))
 
 
@@ -255,7 +256,7 @@ def test_huge_stderr_is_cut_to_its_end(pids):
     started = time.monotonic()
     err = git_process._run_git(sh(pids, body), 60, text=True).stderr
     assert len(err) < git_process.GIT_STDERR_KEEP_CHARS + 100
-    assert err.startswith(f"[{30_000_035 - git_process.GIT_STDERR_KEEP_CHARS} earlier characters cut]\n")
+    assert err.startswith(f"[{30_000_035 - git_process.GIT_STDERR_KEEP_CHARS} earlier characters cut] ")  # the cut first line follows on the notice line
     assert err.endswith("fatal: Authentication failed for x\n")
     assert time.monotonic() - started < 20
 

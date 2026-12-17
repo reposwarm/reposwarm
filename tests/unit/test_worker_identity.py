@@ -111,7 +111,11 @@ class TestWorkerSecretLogging:
 
     def test_api_key_is_not_logged(self, caplog):
         import logging
-        key = 'tmprl-SECRETKEY-0123456789abcdef'
+        # Every 4-char run of this key holds a `~`, which no host name, PID, hex suffix or other log line
+        # here holds, so a run can only be in the log if the key itself was logged (no chance match:
+        # the old key's `0123456789abcdef` matched a PID such as 2345).
+        key = 'tm~SEC~RET~KEY~Z9q~W7x~0a1'
+        assert all('~' in key[i:i + 4] for i in range(len(key) - 3))
         caplog.set_level(logging.DEBUG)
         with patch.dict(os.environ, {'TEMPORAL_API_KEY': key}):
             config = _get_temporal_config()
