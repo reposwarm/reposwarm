@@ -1,5 +1,6 @@
 from temporalio import activity
 import os
+import re
 import stat
 import sys
 import json
@@ -7,6 +8,7 @@ import asyncio
 import concurrent.futures
 import shutil
 import subprocess
+import time
 from typing import Optional
 
 # Import Pydantic models for type safety
@@ -880,6 +882,28 @@ async def _save_to_arch_hub_local(arch_files: list) -> dict:
     }
 
 
+# The hub save's git commands (clone, push) end within this, 60 s under its 600 s start-to-close,
+# as the clone job's (CLONE_JOB_TIMEOUT_SECONDS).
+HUB_GIT_JOB_TIMEOUT_SECONDS = 540
+
+
+async def _git_job(groups: "_GitGroups", detail: str, fn, *args):
+    """fn(*args) in a thread, as the clone runs: the event loop stays free and the activity
+    heartbeats every CLONE_HEARTBEAT_SECONDS, so a cancel reaches it; on a failure or cancel its
+    git commands (in groups) are killed and the thread is waited for (bounded) before re-raising."""
+    job = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+    try:
+        while not job.done():
+            await asyncio.wait([job], timeout=CLONE_HEARTBEAT_SECONDS)
+            if activity.in_activity():
+                activity.heartbeat(detail)
+        return job.result()
+    except BaseException:
+        groups.kill()
+        await _wait_through_cancels(job, CLONE_THREAD_WAIT_SECONDS)
+        raise
+
+
 @activity.defn
 async def save_to_arch_hub(arch_files: list) -> dict:
     """
@@ -938,9 +962,11 @@ async def save_to_arch_hub(arch_files: list) -> dict:
             
             activity.logger.info(f"Cloning repository: {without_userinfo(repo_url)}")
             
-            # Use GitRepositoryManager which handles GitHub token authentication
-            git_manager = GitRepositoryManager(activity.logger)
-            cloned_repo_path = git_manager.clone_or_update(repo_url, repo_dir)
+            # Use GitRepositoryManager which handles GitHub token authentication. Its git commands
+            # (clone, push) run in these groups: together they end by one deadline (HUB_GIT_JOB_TIMEOUT_SECONDS).
+            groups = _GitGroups(deadline=time.monotonic() + HUB_GIT_JOB_TIMEOUT_SECONDS)
+            git_manager = GitRepositoryManager(activity.logger, groups)
+            cloned_repo_path = await _git_job(groups, "git:cloning", git_manager.clone_or_update, repo_url, repo_dir)
             
             activity.logger.info(f"Repository cloned successfully to: {cloned_repo_path}")
             
@@ -1081,7 +1107,8 @@ async def save_to_arch_hub(arch_files: list) -> dict:
             activity.logger.info(f"Pushing to branch: {current_branch}")
 
             # Push changes using GitRepositoryManager
-            push_result = git_manager.push_with_authentication(repo_dir, current_branch)
+            push_result = await _git_job(groups, "git:pushing", git_manager.push_with_authentication, repo_dir,
+                                         current_branch)
             
             if push_result["status"] != "success":
                 raise Exception(push_result["message"])
@@ -1606,9 +1633,13 @@ def _clone_at_commit(repo_url: str, repo_name: str, repo_dir: str, commit: Optio
         # The commit the clone is at: the workflow checks a re-clone against the run's commit.
         head = _run_git(["git", "-C", result["repo_path"], "rev-parse", "HEAD"], GIT_LOCAL_TIMEOUT_SECONDS, groups,
                         text=True)
-    except BaseException:
+    except BaseException as e:
         if groups.stopped:
             shutil.rmtree(repo_dir, ignore_errors=True)
+        if isinstance(e, subprocess.TimeoutExpired):
+            # Not str(e): it is the command line with the clone dir. Retryable.
+            raise Exception("Failed to clone repository: a git command timed out "
+                            f"after {e.timeout:.0f} s; it was killed") from None
         raise
     if head.returncode == 0:
         result["head"] = head.stdout.strip()
@@ -1637,6 +1668,13 @@ def _git_env_for(repo_url: str) -> dict:
     return {**os.environ, **GitRepositoryManager(logging.getLogger(__name__))._git_auth_env(repo_url)}
 
 
+def _clone_failure(repo_url: str, stderr, returncode=None) -> str:
+    """git's reason for a failed clone command of repo_url: the git manager's one text (clone_failure)."""
+    import logging
+    from investigator.core.git_manager import GitRepositoryManager
+    return GitRepositoryManager(logging.getLogger(__name__)).clone_failure(stderr, repo_url, returncode)
+
+
 def _checkout_commit(repo_url: str, repo_path: str, commit: str, groups: Optional["_GitGroups"] = None) -> None:
     """Detach the clone at commit; fetch it first if the clone lacks it. Fails the clone if it is gone.
 
@@ -1651,15 +1689,20 @@ def _checkout_commit(repo_url: str, repo_path: str, commit: str, groups: Optiona
     checkout = ["git", "-C", repo_path, "checkout", "-q", "--detach", commit]
     if _run_git(checkout, GIT_LOCAL_TIMEOUT_SECONDS, groups, env=env).returncode == 0:
         return
-    _run_git(["git", "-C", repo_path, "fetch", "-q", "--depth", "1", "origin", commit], GIT_FETCH_TIMEOUT_SECONDS,
-             groups, env=env)
+    fetch = _run_git(["git", "-C", repo_path, "fetch", "-q", "--depth", "1", "origin", commit],
+                     GIT_FETCH_TIMEOUT_SECONDS, groups, env=env, text=True)
     result = _run_git(checkout, GIT_LOCAL_TIMEOUT_SECONDS, groups, env=env, text=True)
     if result.returncode != 0:
         # The commit is here but its checkout failed (a refused credential for a lazy blob
         # fetch, a full disk): retryable, and not "gone". GIT_NO_LAZY_FETCH: only look locally.
         here = ["git", "-C", repo_path, "cat-file", "-e", f"{commit}^{{commit}}"]
         if _run_git(here, GIT_LOCAL_TIMEOUT_SECONDS, groups, env={**env, "GIT_NO_LAZY_FETCH": "1"}).returncode == 0:
-            raise Exception(f"Checkout of commit {commit} failed: {without_userinfo(result.stderr)}")
+            raise Exception(f"Checkout of commit {commit} failed: {_clone_failure(repo_url, result.stderr, result.returncode)}")
+        if fetch.returncode != 0 and _UNREACHED.search(fetch.stderr or ""):
+            # Not here, and the server never answered for it (a refused or missing credential, no
+            # connection): retryable with git's reason, not CommitGone (which says it is gone).
+            raise Exception(f"Failed to clone repository: the fetch of commit {commit} failed: "
+                            f"{_clone_failure(repo_url, fetch.stderr, fetch.returncode)}")
         from temporalio.exceptions import ApplicationError
         raise ApplicationError(f"Commit {commit} of {repo_name_for_log(repo_url)} is no longer in the repository; "
                                "the run cannot read the same files again", type=COMMIT_GONE, non_retryable=True)
@@ -1670,6 +1713,11 @@ def repo_name_for_log(repo_url: str) -> str:
 
 
 COMMIT_GONE = "CommitGone"  # a re-clone cannot check out the run's commit (force-push, deleted branch)
+# git's words for a fetch that never reached an answer about the commit: a credential it could not get
+# or that was refused, or no connection / HTTP error ("unable to access"). A gone commit is a remote
+# error ("not our ref", "couldn't find remote ref"), which these do not match.
+_UNREACHED = re.compile(r"could not read (username|password)|authentication failed|unable to access",
+                        re.IGNORECASE)
 
 
 def _clone_repository_sync(repo_url: str, repo_name: str, repo_dir: Optional[str] = None,
@@ -1804,7 +1852,7 @@ def _shallow_clone_repository(repo_url: str, target_dir: str, depth: int = 1, lo
         raise Exception("Shallow clone timed out") from None  # str(e) would quote the URL
 
     if result.returncode != 0:
-        raise Exception(f"Shallow clone failed: {without_userinfo(result.stderr)}")
+        raise Exception(f"Shallow clone failed: {_clone_failure(repo_url, result.stderr, result.returncode)}")
 
     return target_dir
 
@@ -1841,7 +1889,8 @@ def _minimal_clone_repository(repo_url: str, target_dir: str, logger=None,
     def run(args, timeout=60, env=None):  # killable, within the clone job's deadline; check=True as before
         result = _run_git(git_c + args, timeout, groups, env=env, text=True)
         if result.returncode != 0:
-            raise subprocess.CalledProcessError(result.returncode, git_c[:1] + args[:1], result.stdout, result.stderr)
+            # git's reason, not CalledProcessError's text (the command, no reason)
+            raise Exception(f"Minimal clone failed at git {args[0]}: {_clone_failure(repo_url, result.stderr, result.returncode)}")
         return result
 
     # Initialize repository
@@ -1872,7 +1921,7 @@ def _minimal_clone_repository(repo_url: str, target_dir: str, logger=None,
         raise Exception("Minimal fetch timed out") from None
 
     if result.returncode != 0:
-        raise Exception(f"Minimal fetch failed: {without_userinfo(result.stderr)}")
+        raise Exception(f"Minimal fetch failed: {_clone_failure(repo_url, result.stderr, result.returncode)}")
 
     # Checkout the fetched branch
     run(['checkout', 'FETCH_HEAD'], 600, auth_env)

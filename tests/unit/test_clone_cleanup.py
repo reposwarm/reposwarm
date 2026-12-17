@@ -256,7 +256,8 @@ exec "{real}" "$@"
 
 def _timed_out_and_left_nothing(call):
     started = time.monotonic()
-    with pytest.raises(subprocess.TimeoutExpired):
+    # TimeoutExpired from a bare git step; from _clone_at_commit its text without the command (CORE-23)
+    with pytest.raises(Exception, match="timed out after"):
         call()
     assert time.monotonic() - started < 5
     assert sleepers() == []  # git's child was killed with it
@@ -290,8 +291,9 @@ async def test_a_hung_fetch_times_out_and_leaves_no_dir_and_no_process(source, r
     hanging_git("fetch")
     monkeypatch.setattr(ia, "GIT_FETCH_TIMEOUT_SECONDS", 1)
 
-    with pytest.raises(subprocess.TimeoutExpired):
+    with pytest.raises(Exception, match="^Failed to clone repository: a git command timed out after 1 s") as e:
         await ia.clone_repository_activity(path, "demo", "d" * 40)
+    assert type(e.value) is Exception and path not in str(e.value)  # no command line, no local path
 
     assert left(root) == [] and sleepers() == []
 

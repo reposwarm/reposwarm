@@ -324,7 +324,7 @@ def test_site_git_manager_clone_logs_and_error(monkeypatch, caplog, tmp_path):
     manager = _manager(monkeypatch)
 
     def fail(cmd, *_a, **_k):
-        raise git.exc.GitCommandError(["git", "clone", "--", "<url>"], 128, f"fatal: could not read {URL}")
+        raise subprocess.CalledProcessError(128, ["git", "clone", "--", "<url>"], "", f"fatal: could not read {URL}")
     monkeypatch.setattr(manager, "_git", fail)
     with pytest.raises(Exception) as error:
         manager._clone_repository(URL, str(tmp_path / "r"))

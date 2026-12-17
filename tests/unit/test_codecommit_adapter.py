@@ -155,14 +155,16 @@ class TestCodeCommitPushAuthentication:
             push_result.stdout = "Success"
             push_result.stderr = ""
 
-            mock_run.side_effect = [get_url_result, push_result]
+            mock_run.side_effect = [get_url_result]
 
-            result = manager.push_with_authentication("/fake/repo", "main")
+            # The push runs through the killable runner (CORE-23).
+            with patch('investigator.core.git_manager._run_git', return_value=push_result) as run_git:
+                result = manager.push_with_authentication("/fake/repo", "main")
 
             assert result['status'] == 'success'
             # Credentials reach git only through the push's environment.
-            push_call = mock_run.call_args_list[1]
-            assert push_call.args[0] == ["git", "push", "origin", "main"]
+            push_call = run_git.call_args
+            assert push_call.args[0] == ["git", "-C", "/fake/repo", "push", "origin", "main"]
             assert push_call.kwargs['env']['REPOSWARM_GIT_PASSWORD'] == 'test-pass'
             assert 'test-pass' not in str(push_call.args)
             # No git config writes, global or local, and no set-url with embedded creds

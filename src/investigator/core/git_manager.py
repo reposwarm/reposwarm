@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from urllib.parse import urlparse, urlunparse
 from .utils import Utils
 from utils.git_process import _GitGroups, _run_git
@@ -14,6 +15,17 @@ from utils.log_safety import without_userinfo
 # A clone command alone (the clone activity's job deadline may cut it shorter): under the
 # clone activity's 600 s start-to-close, so a hung git is killed before the server gives up.
 GIT_CLONE_TIMEOUT_SECONDS = 540
+# The update (fetch, then pull) and the hub push: each call ends within this, cut further by the
+# job deadline of the manager's git groups (the hub save's is 540 s, under its 600 s start-to-close).
+GIT_PULL_TIMEOUT_SECONDS = 540
+GIT_PUSH_TIMEOUT_SECONDS = 540
+
+# git's own reason for a failure: its fatal/error/remote lines. Progress and "Cloning into '<dir>'..."
+# lines are left out (a local path).
+_REASON_LINE = re.compile(r"^(fatal|error|remote):", re.IGNORECASE)
+# What git says when the server wanted a credential it did not get, or refused the one it got.
+_NEEDS_CREDENTIAL = ("could not read username", "could not read password", "authentication failed",
+                     "returned error: 401", "returned error: 403")
 
 _HOST_RE = re.compile(r'^[a-z0-9.-]+$')
 _CODECOMMIT_HOST_RE = re.compile(r'^git-codecommit(-fips)?\.[a-z0-9-]+\.amazonaws\.com(\.cn)?$')
@@ -26,6 +38,21 @@ _HELPER = (
     '!f() { test "$1" = get || exit 0; '
     f'printf "username=%s\\npassword=%s\\n" "${_ENV_USER}" "${_ENV_PASS}"; }}; f'
 )
+
+
+def git_reason(stderr, returncode=None) -> str:
+    """git's own reason from a failed command's stderr as _run_git returns it (masked and capped by
+    _safe_stderr, not masked again here): its fatal/error/remote lines, else its last line. A git
+    killed by a signal (an OOM kill is -9) often writes nothing: then that is said."""
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", "replace")
+    lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+    kept = [line for line in lines if _REASON_LINE.match(line)] or lines[-1:]
+    if kept:
+        return "; ".join(kept)
+    if returncode is not None and returncode < 0:
+        return f"git was killed by signal {-returncode} (an out-of-memory kill is signal 9)"
+    return "git gave no reason"
 
 
 class GitRepositoryManager:
@@ -243,6 +270,30 @@ class GitRepositoryManager:
             'azure': "Azure DevOps",
         }.get(self._provider_for_url(url) or '', "unknown")
 
+    def clone_failure(self, stderr, repo_url: str, returncode=None) -> str:
+        """The one text for a failed git command of a clone of repo_url, used by every clone path.
+
+        stderr must be _run_git's (secrets and URL passwords masked, its end kept). The text is git's
+        own reason (git_reason, through _sanitize_error_message), and when git was refused or could not get a user name: the URL's own
+        password, the provider's token, or (no credential applies to this host) that plainly.
+        """
+        # _sanitize_error_message also masks the provider user names, as the clone error did before.
+        reason = self._sanitize_error_message(git_reason(stderr, returncode))
+        low = reason.lower()
+        if "authentication failed" in low:
+            # A password in the URL is what git sent (it asks no helper then), so the
+            # provider's token was not tried: do not send the operator to it.
+            if urlparse(repo_url).password is not None:
+                return ("Authentication failed: the user and password in the repository URL were refused. "
+                        "Check the URL's own credentials.")
+            if self._get_credentials_for_url(repo_url):
+                return f"Authentication failed for {self._detect_provider_name(repo_url)}. Check credentials."
+        if (any(sign in low for sign in _NEEDS_CREDENTIAL) and not self._get_credentials_for_url(repo_url)
+                and urlparse(repo_url).password is None):
+            return ("the server wants a credential and no credential is configured for this host "
+                    f"(git: {reason})")
+        return reason
+
     def _sanitize_error_message(self, error_msg: str) -> str:
         """
         Remove ALL known credentials from an error message.
@@ -279,14 +330,21 @@ class GitRepositoryManager:
             repo = git.Repo(repo_dir)
             self.logger.info("Pulling latest changes from remote repository")
 
-            origin = repo.remotes.origin
-            with repo.git.custom_environment(**self._git_auth_env(origin.url)):
-                origin.fetch()
-                origin.pull()
+            # Killable and bounded (_run_git in this manager's groups), as the clone: GitPython's
+            # fetch and pull had no timeout. Both commands together end within the bound.
+            env = {**os.environ, **self._git_auth_env(repo.remotes.origin.url)}
+            end = time.monotonic() + GIT_PULL_TIMEOUT_SECONDS
+            for step in ('fetch', 'pull'):
+                self._git(['git', '-C', repo_dir, step, '-v', '--', 'origin'], end - time.monotonic(), env,
+                          git.exc.GitCommandError)
 
             self.logger.info(f"Repository successfully updated at: {repo_dir}")
             return repo_dir
 
+        except subprocess.TimeoutExpired:
+            # Not str(e): it quotes the command. Retryable: a plain Exception.
+            raise Exception(f"Git pull timed out (bound {GIT_PULL_TIMEOUT_SECONDS} s, or the job's deadline "
+                            "when sooner); its git commands were killed") from None
         except Exception as e:
             import git
             if isinstance(e, git.exc.GitCommandError):
@@ -306,7 +364,6 @@ class GitRepositoryManager:
         self._ensure_clean_directory(target_dir)
         
         try:
-            import git
             safe_url = self._sanitize_url_for_logging(repo_location)
             self.logger.info(f"Cloning repository from: {safe_url}")
             
@@ -317,44 +374,32 @@ class GitRepositoryManager:
             
             # Not GitPython's clone_from: it has no timeout and cannot be killed (R7-1).
             self._git(['git', 'clone', '-v', '--', repo_location, target_dir], GIT_CLONE_TIMEOUT_SECONDS,
-                      {**os.environ, **auth_env}, git.exc.GitCommandError)
+                      {**os.environ, **auth_env})
             self.logger.info(f"Repository successfully cloned to: {target_dir}")
             return target_dir
-            
-        except Exception as e:
-            import git
-            if isinstance(e, git.exc.GitCommandError):
-                sanitized = self._sanitize_error_message(str(e))
-                self.logger.error(f"Git clone failed: {sanitized}")
-                
-                # Check if it's a resource issue (exit code -9 or similar)
-                if "exit code(-9)" in str(e) or "Killed" in str(e):
-                    self.logger.warning("Detected potential resource issue, attempting shallow clone")
-                    if os.path.exists(target_dir):
-                        shutil.rmtree(target_dir, ignore_errors=True)
-                    
-                    try:
-                        return self._shallow_clone_fallback(repo_location, target_dir)
-                    except Exception as shallow_error:
-                        shallow_msg = self._sanitize_error_message(str(shallow_error))
-                        self.logger.error(f"Shallow clone also failed: {shallow_msg}")
-                        raise Exception(f"Failed to clone repository even with shallow clone: {shallow_msg}")
-                
-                if "Authentication failed" in str(e):
-                    # A password in the URL is what git sent (it asks no helper then), so the
-                    # provider's token was not tried: do not send the operator to it.
-                    if urlparse(repo_location).password is not None:
-                        raise Exception("Failed to clone repository: Authentication failed: the user and "
-                                        "password in the repository URL were refused. Check the URL's own "
-                                        "credentials.")
-                    provider = self._detect_provider_name(repo_location)
-                    raise Exception(f"Failed to clone repository: Authentication failed for {provider}. Check credentials.")
-                
-                raise Exception(f"Failed to clone repository: {sanitized}")
-            if isinstance(e, subprocess.TimeoutExpired):
-                # Not str(e): it quotes the command, whose URL may hold a password.
-                raise Exception(f"Git clone timed out after {e.timeout:.0f} s") from None
-            raise
+
+        except subprocess.CalledProcessError as e:
+            # e.stderr is _run_git's (masked, capped); str(e) would show the command line and dir.
+            reason = self.clone_failure(e.stderr, repo_location, e.returncode)
+            self.logger.error(f"Git clone failed: {reason}")
+
+            # A resource issue: git killed (an OOM kill is -9)
+            if e.returncode == -9 or "Killed" in (e.stderr or ""):
+                self.logger.warning("Detected potential resource issue, attempting shallow clone")
+                if os.path.exists(target_dir):
+                    shutil.rmtree(target_dir, ignore_errors=True)
+
+                try:
+                    return self._shallow_clone_fallback(repo_location, target_dir)
+                except Exception as shallow_error:
+                    shallow_msg = self._sanitize_error_message(str(shallow_error))
+                    self.logger.error(f"Shallow clone also failed: {shallow_msg}")
+                    raise Exception(f"Failed to clone repository even with shallow clone: {shallow_msg}")
+
+            raise Exception(f"Failed to clone repository: {reason}")
+        except subprocess.TimeoutExpired as e:
+            # Not str(e): it quotes the command, whose URL may hold a password.
+            raise Exception(f"Git clone timed out after {e.timeout:.0f} s") from None
 
     def _git(self, cmd: list, timeout: float, env=None, error=subprocess.CalledProcessError):
         """One clone command in this manager's git groups; a non-zero exit raises error(code, cmd, ., stderr)."""
@@ -397,8 +442,7 @@ class GitRepositoryManager:
                 self.logger.error("Even shallow clone was killed - severe resource constraints")
                 return self._minimal_clone_fallback(repo_location, target_dir)
             
-            error_msg = self._sanitize_error_message(e.stderr)
-            raise Exception(f"Shallow clone failed: {error_msg}")
+            raise Exception(f"Shallow clone failed: {self.clone_failure(e.stderr, repo_location, e.returncode)}")
         except subprocess.TimeoutExpired:
             raise Exception("Shallow clone timed out") from None
     
@@ -447,8 +491,8 @@ class GitRepositoryManager:
             return target_dir
             
         except subprocess.CalledProcessError as e:
-            error_msg = self._sanitize_error_message(str(e))
-            raise Exception(f"Minimal clone failed: {error_msg}")
+            # Not str(e): it is the command line with the clone dir, and drops git's reason.
+            raise Exception(f"Minimal clone failed: {self.clone_failure(e.stderr, repo_location, e.returncode)}")
         except subprocess.TimeoutExpired:
             raise Exception("Minimal clone timed out") from None
     
@@ -498,15 +542,18 @@ class GitRepositoryManager:
                     provider = self._detect_provider_name(current_url)
                     self.logger.info(f"Using {provider} authentication via credential helper for push")
             
-            # Perform the push
-            push_result = subprocess.run(
-                ["git", "push", "origin", branch],
-                cwd=repo_dir, capture_output=True, text=True,
-                env={**os.environ, **auth_env},
-            )
-            
+            # Killable and bounded, as the clone (it had no timeout): in this manager's groups, so
+            # their job deadline and kill() apply. stderr comes back masked and capped (_safe_stderr).
+            try:
+                push_result = _run_git(["git", "-C", repo_dir, "push", "origin", branch], GIT_PUSH_TIMEOUT_SECONDS,
+                                       self.git_groups, env={**os.environ, **auth_env}, text=True)
+            except subprocess.TimeoutExpired:
+                message = (f"Failed to push changes: git push timed out (bound {GIT_PUSH_TIMEOUT_SECONDS} s, or "
+                           "the job's deadline when sooner); its git commands were killed")
+                return {"status": "failed", "message": message, "error": message}
+
             if push_result.returncode != 0:
-                error_msg = self._sanitize_error_message(push_result.stderr)
+                error_msg = self._sanitize_error_message(git_reason(push_result.stderr, push_result.returncode))
                 return {
                     "status": "failed",
                     "message": f"Failed to push changes: {error_msg}",
