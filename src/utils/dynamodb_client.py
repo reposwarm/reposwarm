@@ -29,6 +29,16 @@ logger = logging.getLogger(__name__)
 BOTO_CONFIG = BotoConfig(connect_timeout=5, read_timeout=15, retries={"total_max_attempts": 2, "mode": "standard"})
 
 
+def aws_region() -> str:
+    """The region of the table and SSM clients.
+
+    AWS_DEFAULT_REGION, else AWS_REGION, else us-east-1; an empty value counts as unset.
+    AWS_DEFAULT_REGION stays first so a worker that sets it keeps its table region,
+    also when AWS_REGION points Bedrock at another region (model_ids.bedrock_region).
+    """
+    return os.environ.get('AWS_DEFAULT_REGION') or os.environ.get('AWS_REGION') or 'us-east-1'
+
+
 class DynamoDBClient:
     """Client for interacting with the architecture hub DynamoDB table."""
     
@@ -59,7 +69,7 @@ class DynamoDBClient:
         # Initialize boto3 DynamoDB resource
         # Support local DynamoDB for development
         endpoint_url = os.environ.get('DYNAMODB_ENDPOINT')
-        kwargs = {'region_name': os.environ.get('AWS_DEFAULT_REGION', 'us-east-1'), 'config': BOTO_CONFIG}
+        kwargs = {'region_name': aws_region(), 'config': BOTO_CONFIG}
         if endpoint_url:
             kwargs['endpoint_url'] = endpoint_url
             logger.info(f"Using DynamoDB endpoint: {endpoint_url}")
@@ -84,8 +94,7 @@ class DynamoDBClient:
                 os.environ.get('DYNAMODB_TABLE_NAME')  # Also check env var as backup
             ]
             
-            ssm_client = boto3.client('ssm', region_name=os.environ.get('AWS_DEFAULT_REGION', 'us-east-1'),
-                                      config=BOTO_CONFIG)
+            ssm_client = boto3.client('ssm', region_name=aws_region(), config=BOTO_CONFIG)
             
             for path in ssm_paths:
                 if not path:  # Skip None values
