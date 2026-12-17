@@ -688,6 +688,107 @@ def test_clone_failure_hides_the_dir_when_a_user_name_is_part_of_its_path(tmp_pa
     assert "<clone dir>" in text and str(tmp_path) not in text, text
 
 
+# --- round 3: the scrub reads a tail window only (MF1), SF1, SF2 ----------------------------------
+
+R3_ENV = {"GITLAB_TOKEN": TOK, "GITHUB_TOKEN": "ghp_FAKE" + "A" * 32, "BITBUCKET_APP_PASSWORD": "bbpass-FAKE-0000"}
+
+
+def _window_start(text, env, cmd=None):
+    _, reach = gp._secret_patterns(env, cmd)
+    drop = reach + gp._ANSI_MAX_LEN + 4
+    return len(text) - (drop + gp.GIT_STDERR_KEEP_CHARS + 64), drop
+
+
+def _forms():
+    from urllib.parse import quote
+    t = TOK.encode()
+    pct = "".join(f"%{b:02X}" for b in t)
+    return {"plain": TOK, "pct": pct, "pct_split": pct[:7] + "\nremote:    " + pct[7:],
+            "b64_0": _b64(t), "b64_1": _b64(b"Q" + t), "b64_2": _b64(b"QQ" + t),
+            "b64_safe": _b64(b"oauth2:" + t, urlsafe=True), "line_split": TOK[:6] + "\nremote:\t " + TOK[6:]}
+
+
+@pytest.mark.parametrize("form", sorted(_forms()))
+def test_a_secret_across_the_window_start_or_the_kept_start_never_shows(form):
+    """Every encoded form placed at each offset across the window start and across the start of the
+    kept text (window start + drop): the kept text holds no 6 chars of it in a row."""
+    said = _forms()[form]
+    tail = "fatal: the tail line\n" * 2000
+    head = 10**6
+    start, drop = _window_start("y" * head + said + tail, R3_ENV)
+    for anchor in (0, drop):
+        for shift in range(-len(said) - 3, 4):
+            # `said` begins at window start + anchor + shift (the window is counted from the end)
+            text = "y" * (start + anchor + shift) + said + tail
+            out = gp._safe_stderr(text, R3_ENV)
+            flat = out.replace("\nremote:    ", "").replace("\nremote:\t ", "")
+            core = said.replace("\nremote:    ", "").replace("\nremote:\t ", "")
+            for i in range(0, len(core) - 6):
+                piece = core[i:i + 6]
+                if piece.strip("Q=") and piece not in "fatal: the tail line":
+                    assert piece not in flat, (form, anchor, shift, piece)
+
+
+@pytest.mark.parametrize("family", ["remote: %        \n", "%\n", "%\n6", "g\n", "\x1b[", "progress",
+                                    "token_minus_1"])
+def test_the_scrub_costs_by_the_kept_size_not_by_the_input(family):
+    """c83bef3 took 2-8 s on 30 MB of these with 3 secrets (scrub over all of it)."""
+    unit = {"progress": "Receiving objects:  12% (1/9)\r", "token_minus_1": TOK[:-1] + "\n"}.get(family, family)
+    text = (unit * (30_000_000 // len(unit) + 1))[:30_000_000] + "\nfatal: the real reason\n"
+    started = time.monotonic()
+    out = gp._safe_stderr(text, R3_ENV, ["git", "clone", f"https://u:{URLPW}@h/r"])
+    took = time.monotonic() - started
+    print(f"{family!r}: 30 MB in {took:.3f} s")
+    assert took < 0.5 and len(out) < gp.GIT_STDERR_KEEP_CHARS + 100
+    if family != "\x1b[":  # all of it is removed: the 1 MB window cleans to less than drop, nothing kept
+        assert out.endswith("fatal: the real reason\n"), out[-200:]
+
+
+def test_the_scrub_on_bad_bytes_costs_by_the_kept_size():
+    data = b"\xff\x9b1" * 10_000_000 + b"\nfatal: the real reason\n"
+    started = time.monotonic()
+    out = gp._safe_stderr(data, R3_ENV)
+    assert time.monotonic() - started < 0.5 and out.endswith(b"fatal: the real reason\n")
+
+
+def test_the_window_grows_when_cleaning_shrinks_it():
+    text = "fatal: the real reason\n" + "\x1b[0m" * 3000
+    assert "fatal: the real reason" in gp._safe_stderr(text, R3_ENV)
+
+
+def test_a_window_of_only_removed_chars_stays_bounded():
+    text = "fatal: x\n" + "\x00" * 30_000_000
+    started = time.monotonic()
+    out = gp._safe_stderr(text, R3_ENV)
+    assert time.monotonic() - started < 0.5 and len(out) < 100, out
+
+
+@pytest.mark.parametrize("pad", [" ", "   ", "\t", " \t  ", " " * 40])
+def test_a_token_split_over_indented_remote_lines_is_masked(pad):
+    out = gp._safe_stderr(f"remote:{pad}{TOK[:9]}\nremote:{pad}{TOK[9:]}\n", {"GITLAB_TOKEN": TOK})
+    assert TOK[:9] not in out and TOK[9:] not in out, out
+
+
+def test_a_non_ascii_url_password_percent_encoded_is_masked():
+    from urllib.parse import quote
+    pw = "p\u00e4sswo\u0308rd-FAKE"
+    url = f"https://u:{quote(pw, safe='')}@h.invalid/r.git"
+    import re as _re
+    for said in (quote(pw, safe=""), _re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), quote(pw, safe=""))):
+        out = gp._safe_stderr(f"remote: {said}\n", {}, ["git", "clone", url])
+        assert "***" in out and "rd-FAKE" not in out, out
+
+
+def test_overlapping_secrets_and_a_secret_inside_anothers_base64_are_both_masked():
+    a, b = "AAAAfake1111BBBB", "BBBBfake2222CCCC"
+    out = gp._safe_stderr(f"x {a}fake2222CCCC y\n", {"GITHUB_TOKEN": a, "GITLAB_TOKEN": b})
+    assert out == "x *** y\n", out
+    b2 = "fakeSECRETvalue99"
+    bb = _b64(b2.encode())
+    out = gp._safe_stderr(f"x {bb} y\n", {"GITHUB_TOKEN": bb[2:12], "GITLAB_TOKEN": b2})
+    assert bb[4:-4] not in out and bb[12:20] not in out, out
+
+
 def test_the_url_safe_base64_of_a_secret_is_masked():
     secret = "tok>>>???FAKE>>>???"  # its base64 holds `+` and `/`, so the URL-safe form differs
     for k in range(3):
@@ -730,6 +831,21 @@ C = "a" * 40
     (128, f"fatal: git upload-pack: not our ref {C}\nfatal: remote error: upload-pack: not our ref {C}\n", True),
     (128, f"fatal: couldn't find remote ref {C}\n", True),
     (128, f"fatal: remote error: upload-pack: not our ref {C.upper()}\n", True),                     # id case
+    (128, f"fatal: remote error: upload-pack: not our ref {C}\nfatal: the remote end hung up unexpectedly\n",
+     True),                                                                                  # SF3: http v0
+    (128, f"fatal: the remote end hung up unexpectedly\nfatal: remote error: upload-pack: not our ref {C}\n",
+     False),                                                                                 # hung up before
+    (128, "fatal: the remote end hung up unexpectedly\n", False),                                  # hung up alone
+    (128, f"fatal: remote error: upload-pack: not our ref {C}\nremote: fatal: the remote end hung up unexpectedly\n",
+     False),                                                                                 # a remote: copy
+    (128, f"fatal: remote error: upload-pack: not our ref {C}\nfatal: the remote end hung up unexpectedly\n"
+          "fatal: unable to access 'https://h/r.git/': Could not resolve host: h\n", False),        # + DNS
+    (128, f"fatal: remote error: upload-pack: not our ref {C}\nfatal: the remote end hung up unexpectedly\n"
+          "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\n", False),  # + HTTP error
+    (128, f"fatal: remote error: upload-pack: not our ref {C}\nfatal: the remote end hung up unexpectedly\n"
+          "fatal: Authentication failed for 'https://h/r.git/'\n", False),                         # + credential
+    (128, f"fatal: remote error: upload-pack: not our ref {C}\nfatal: the remote end hung up unexpectedly\n"
+          "error: connection reset by peer\n", False),                                            # + reset
 ])
 def test_commit_gone_only_from_gits_fatal_line_naming_the_runs_commit(code, stderr, gone, tmp_path, monkeypatch):
     from temporalio.exceptions import ApplicationError

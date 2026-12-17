@@ -1727,17 +1727,22 @@ _NOT_A_CLEAN_ANSWER = re.compile(
 
 def _commit_gone(fetch, commit: str) -> bool:
     """CommitGone only from a failed fetch whose git `fatal:` line names this run's commit as not on the
-    server, with no credential, HTTP-error or network sign anywhere in the text."""
+    server, with no credential, HTTP-error or network sign anywhere in the text. One exception: git's
+    own `fatal: the remote end hung up unexpectedly` line after that gone line is how git ends a gone
+    answer over smart-http protocol v0, so it is not counted as a sign; any other sign still wins."""
     text = fetch.stderr or ""
     if isinstance(text, bytes):
         text = text.decode("utf-8", "replace")
-    if fetch.returncode == 0 or _NOT_A_CLEAN_ANSWER.search(text):
+    if fetch.returncode == 0:
         return False
-    for line in text.split("\n"):  # git's own line breaks only (not U+2028, NEL, a lone CR)
-        m = _GONE_LINE.match(line.strip())
-        if m and m.group(1).lower() == commit.lower():  # git names the id as the fetch asked for it
-            return True
-    return False
+    lines = text.split("\n")  # git's own line breaks only (not U+2028, NEL, a lone CR)
+    gone_at = next((i for i, line in enumerate(lines) if (m := _GONE_LINE.match(line.strip()))
+                    and m.group(1).lower() == commit.lower()), None)  # git names the id as the fetch asked for it
+    if gone_at is None:
+        return False
+    signs = [line for i, line in enumerate(lines)
+             if not (i > gone_at and line.strip() == "fatal: the remote end hung up unexpectedly")]
+    return not _NOT_A_CLEAN_ANSWER.search("\n".join(signs))
 
 
 def _clone_repository_sync(repo_url: str, repo_name: str, repo_dir: Optional[str] = None,

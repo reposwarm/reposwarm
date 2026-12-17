@@ -161,20 +161,26 @@ def _run_git(cmd: list, timeout: float, groups: Optional[_GitGroups] = None, env
 
 
 # ANSI escape sequences (CSI, OSC, other ESC forms) and control bytes other than tab and line feed:
-# removed before masking, so a token split by one of them is joined again.
-_ANSI = re.compile(r"[\x9b\udc9b][0-?]*[ -/]*[@-~]"          # 8-bit CSI (as text, or a byte that is not UTF-8)
-                   r"|\x1b(?:\[[0-?]*[ -/]*[@-~]"          # CSI, any parameter bytes (`:`, `<=>?`)
-                   r"|[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)?"  # OSC, DCS, SOS, PM, APC strings
-                   r"|[ -/]+[0-~]"                         # nF: charset `(B`, `#8`
-                   r"|[0-~])?")                            # any other two-byte form
+# removed before masking, so a token split by one of them is joined again. Each form is at most
+# _ANSI_MAX_LEN chars (a longer one is removed in part), so the scrub window can bound it.
+_ANSI_RUN = 256
+_ANSI_MAX_LEN = 2 * _ANSI_RUN + 3
+_ANSI = re.compile(rf"[\x9b\udc9b][0-?]{{0,{_ANSI_RUN}}}[ -/]{{0,{_ANSI_RUN}}}[@-~]"  # 8-bit CSI (text, or a non-UTF-8 byte)
+                   rf"|\x1b(?:\[[0-?]{{0,{_ANSI_RUN}}}[ -/]{{0,{_ANSI_RUN}}}[@-~]"  # CSI, any parameter bytes
+                   rf"|[\]PX^_][^\x07\x1b]{{0,{_ANSI_RUN}}}(?:\x07|\x1b\\)?"     # OSC, DCS, SOS, PM, APC strings
+                   rf"|[ -/]{{1,{_ANSI_RUN}}}[0-~]"                                # nF: charset `(B`, `#8`
+                   r"|[0-~])?")                                                   # any other two-byte form
 # C0 (not tab or line feed), DEL, C1 (U+0080-U+009F, NEL among them) and the Unicode line and
 # paragraph separators (str.splitlines splits on them).
 _CONTROL_CHARS = [chr(c) for c in (*range(0x00, 0x09), *range(0x0b, 0x20), *range(0x7f, 0xa0), 0x2028, 0x2029,
                                     *range(0xdc80, 0xdca0))]  # the last: C1 bytes that are not UTF-8
 _DROP_CONTROL = {ord(c): None for c in _CONTROL_CHARS}
-# Between two characters of a secret, a line break (and git's `remote: ` prefix of the next line)
-# is skipped, so a token split across lines is still masked.
-_GAP = r"(?:\n(?:remote: ?)?)?"
+# Between two characters of a secret, a line break (and git's `remote:` prefix of the next line,
+# with up to _GAP_SPACES spaces or tabs: git pads server lines) is skipped, so a token split
+# across lines is still masked.
+_GAP_SPACES = 64
+_GAP = rf"(?:\n(?:remote:[ \t]{{0,{_GAP_SPACES}}})?)?"
+_GAP_MAX_LEN = len("\nremote:") + _GAP_SPACES
 _B64_MIN_CORE = 8  # an encoded run shorter than this is too common to mask (a short secret)
 
 
@@ -197,17 +203,21 @@ def _cmd_url_secrets(cmd) -> set:
 
 
 def _percent_or_plain(secret: str) -> str:
-    """A regex for secret written plain, %-encoded (either hex case) or any mix, char by char,
-    each char allowed to be split from the next by a line break (_GAP)."""
-    parts = []
-    for ch in secret:
-        # A line break may also split one %XX escape.
-        alts = [re.escape(ch)] + ["%" + _GAP + _GAP.join(f"[{h.lower()}{h.upper()}]" if h.isalpha() else h
-                                                         for h in f"{b:02X}")
-                                  for b in ch.encode("utf-8", "surrogateescape")]
-        parts.append("(?:" + "|".join(alts) + ")" if len(alts) > 1 else alts[0])
+    """A regex for secret written plain, %-encoded (either hex case) or any mix, char by char: each
+    char plain, or the %XX escapes of all its UTF-8 bytes in a row (`%C3%A4` for `ä`). A line break
+    (_GAP) may sit between two chars, and inside or between the escapes of one char."""
+    def esc(b: int) -> str:
+        return "%" + _GAP + _GAP.join(f"[{h.lower()}{h.upper()}]" if h.isalpha() else h for h in f"{b:02X}")
+    parts = [f"(?:{re.escape(ch)}|{_GAP.join(esc(b) for b in ch.encode('utf-8', 'surrogateescape'))})"
+             for ch in secret]
     return _GAP.join(parts)
 
+
+def _percent_reach(secret: str) -> int:
+    """The longest text _percent_or_plain(secret) can match."""
+    per_char = [max(len(ch), sum(3 + 2 * _GAP_MAX_LEN for _ in ch.encode("utf-8", "surrogateescape"))
+                    + (len(ch.encode("utf-8", "surrogateescape")) - 1) * _GAP_MAX_LEN) for ch in secret]
+    return sum(per_char) + (len(secret) - 1) * _GAP_MAX_LEN
 
 def _base64_cores(raw: bytes) -> set:
     """The base64 runs (standard and URL-safe) that only raw's own bits decide, at each of the three
@@ -241,7 +251,9 @@ def _secret_patterns(env: dict, cmd) -> list:
     # which a match must start with: a text holding none of them is not scanned (fast `in` tests).
     patterns = [(_percent_or_plain(s), _starts(s, True)) for s in sorted(secrets, key=len, reverse=True)]
     patterns += [(_GAP.join(map(re.escape, t)), _starts(t, False)) for t in sorted(texts, key=len, reverse=True)]
-    return [(re.compile(p), starts) for p, starts in patterns]
+    # reach: the longest text any pattern can match.
+    reach = max([_percent_reach(s) for s in secrets] + [len(t) + (len(t) - 1) * _GAP_MAX_LEN for t in texts] + [0])
+    return [(re.compile(p), starts) for p, starts in patterns], reach
 
 
 def _starts(secret: str, percent: bool) -> set:
@@ -256,45 +268,86 @@ def _starts(secret: str, percent: bool) -> set:
     return starts
 
 
+_WINDOW_MAX = 1 << 20  # the most raw text the scrub reads, however much git wrote
+
+
 def _safe_stderr(err, env: dict, cmd=None):
-    """git's stderr with every secret the worker holds masked, then every URL userinfo (user:password@)
-    masked by log_safety (the repo's one rule), then cut to its last GIT_STDERR_KEEP_CHARS characters.
+    """git's stderr cut to its last GIT_STDERR_KEEP_CHARS characters, with every secret the worker
+    holds masked and every URL userinfo (user:password@) masked by log_safety (the repo's one rule).
 
-    The secrets are the values of GIT_SECRET_ENV_NAMES in env and the password of any URL in cmd (the
-    git command). ANSI escapes and control bytes (NUL, CR, ...; not tab or line feed) are removed
-    first. Each secret is masked written plain, %-encoded (either hex case, or a mix), and in base64
-    (standard and URL-safe, with or without padding) at each of the three byte alignments, so also
-    inside a longer encoded string such as a `user:secret` header value (the user part stays
-    readable); any of these may be split across lines. Not covered: other encodings (hex, double %-encoding, base32, JSON
-    escapes), a secret split by other text, the last 1-2 base64 chars of an encoded secret (they carry
-    a few of its bits), base64 runs shorter than _B64_MIN_CORE.
+    The secrets are the values of GIT_SECRET_ENV_NAMES in env (also without surrounding whitespace:
+    a value read from a file may end in a newline) and the password of any URL in cmd. ANSI escapes
+    and control chars (C0 but tab and line feed, DEL, C1, U+2028/9) are removed first. Each secret is
+    masked written plain, %-encoded (either hex case or a mix; a char of several UTF-8 bytes as one
+    run of escapes), and in base64 (standard and URL-safe, padded or not) at each of the three byte
+    alignments, so also inside a longer encoded string such as a `user:secret` header value (the user
+    part stays readable); any of these may be split by line breaks (_GAP). Not covered: other
+    encodings (hex, double %-encoding, base32, JSON escapes, HTML entities), a secret split by other
+    text, the last 1-2 base64 chars of an encoded secret (they carry a few of its bits), base64 runs
+    shorter than _B64_MIN_CORE.
 
-    The secrets are masked before the cut, so a cut never leaves part of one; longest first, so a
-    secret inside another hides none of it; and each also without surrounding whitespace (a value read
-    from a file may end in a newline). The userinfo rule (log_safety.tail_without_userinfo) reads only
-    the kept tail and masks its cut first line up to its last `@`, so a cut never leaves the head of a
-    password. The result, with its cut line, is at most GIT_STDERR_KEEP_CHARS plus that line.
+    Cost is bounded by the kept size, not by what a server sends: only a tail window is read.
+    - reach: the longest text any secret pattern can match; drop = reach + _ANSI_MAX_LEN + 4.
+    - The window is the last drop + GIT_STDERR_KEEP_CHARS + 64 units of err (bytes or chars). It is
+      decoded, cleaned (ANSI, control chars) and masked on its own. If cleaning leaves fewer than drop
+      + GIT_STDERR_KEEP_CHARS chars, the window grows 4x, up to _WINDOW_MAX; past that fewer chars are
+      kept.
+    - Then the first drop chars of the cleaned window are not kept. Only those can differ from
+      cleaning the whole text (an ANSI form or UTF-8 char cut at the window start, at most
+      _ANSI_MAX_LEN + 4), and a secret match that starts before the window ends within reach of it.
+      So a match that reaches the kept text lies wholly inside the window and is masked there.
+    - All patterns are matched on the same cleaned text and their spans are joined, so masking one
+      secret never breaks the match of another (a secret inside another's base64, two overlapping
+      secrets).
+    The userinfo rule (log_safety.tail_without_userinfo) then masks a cut first line up to its last
+    `@`. The result, with its cut line, is at most GIT_STDERR_KEEP_CHARS plus that line.
     """
     from utils.log_safety import tail_without_userinfo
     if not err:
         return err
     raw = isinstance(err, bytes)
-    text = err.decode("utf-8", "surrogateescape") if raw else err
-    patterns = _secret_patterns(env, cmd)
+    patterns, reach = _secret_patterns(env, cmd)
+    drop = reach + _ANSI_MAX_LEN + 4  # 4: a UTF-8 char the byte slice cut
+    size = drop + GIT_STDERR_KEEP_CHARS + 64
+    while True:
+        cut = len(err) > size
+        piece = err[-size:] if cut else err
+        text = piece.decode("utf-8", "surrogateescape") if raw else piece
+        if "\x1b" in text or "\x9b" in text or "\udc9b" in text:
+            text = _ANSI.sub("", text)
+        text = text.translate(_DROP_CONTROL)
+        if not cut or len(text) >= drop + GIT_STDERR_KEEP_CHARS or size >= _WINDOW_MAX:
+            break
+        size = min(size * 4, _WINDOW_MAX)
 
-    def mask(t: str) -> str:
+    def spans(t: str) -> list:
+        found = []
         for pattern, starts in patterns:
             # A one-char `in` is a fast scan; the longer starts are tested only when it found one.
             if any(s[0] in t for s in starts) and any(s in t for s in starts):
-                t = pattern.sub("***", t)
-        return t
-    if "\x1b" in text or "\x9b" in text or "\udc9b" in text:
-        text = _ANSI.sub("", text)
-    text = text.translate(_DROP_CONTROL)
-    text = mask(text)
-    total = len(text)
-    text = tail_without_userinfo(text, GIT_STDERR_KEEP_CHARS)
-    if total > GIT_STDERR_KEEP_CHARS:
+                found += [m.span() for m in pattern.finditer(t) if m.end() > m.start()]
+        return sorted(found)
+
+    def mask(t: str, start: int = 0) -> str:
+        """t with every match masked, from index start on (a match across start masks from it)."""
+        out, at = [], start
+        for a, b in spans(t):
+            if b <= at:
+                continue
+            if a < at:  # overlaps the span just masked: widen it
+                at = b
+                continue
+            out += [t[at:a], "***"]
+            at = b
+        return "".join(out) + t[at:]
+    # shortcut: when even _WINDOW_MAX raw units clean to fewer than drop chars (a server sent that
+    # much escape or control text), nothing is kept, git's own last lines included.
+    kept = mask(text, drop) if cut else mask(text)
+    total = len(err) - (len(text) - drop if cut else len(text)) + len(kept)
+    if cut:
+        kept = " " + kept  # so the userinfo rule treats the first line as cut
+    text = tail_without_userinfo(kept, min(GIT_STDERR_KEEP_CHARS, len(kept) - 1) if cut else GIT_STDERR_KEEP_CHARS)
+    if cut or total > GIT_STDERR_KEEP_CHARS:
         # Masked again: a secret may match the cut line's own words or count.
-        text = mask(f"[{total - GIT_STDERR_KEEP_CHARS} earlier characters cut]\n") + text
+        text = mask(f"[{total - len(text)} earlier characters cut]\n") + text
     return text.encode("utf-8", "surrogateescape") if raw else text
