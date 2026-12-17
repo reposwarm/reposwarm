@@ -404,9 +404,11 @@ class GitRepositoryManager:
                 except Exception as shallow_error:
                     shallow_msg = self._sanitize_error_message(str(shallow_error))
                     self.logger.error(f"Shallow clone also failed: {shallow_msg}")
-                    raise Exception(f"Failed to clone repository even with shallow clone: {shallow_msg}")
+                    raise Exception(f"Failed to clone repository even with shallow clone: {shallow_msg}") from None
 
-            raise Exception(f"Failed to clone repository: {reason}")
+            # from None: the chained CalledProcessError is the command line with the clone dir, and
+            # a logged traceback (the SDK logs failed activities with exc_info) would print it.
+            raise Exception(f"Failed to clone repository: {reason}") from None
         except subprocess.TimeoutExpired as e:
             # Not str(e): it quotes the command, whose URL may hold a password.
             raise Exception(f"Git clone timed out after {e.timeout:.0f} s") from None
@@ -453,7 +455,7 @@ class GitRepositoryManager:
                 self.logger.error("Even shallow clone was killed - severe resource constraints")
                 return self._minimal_clone_fallback(repo_location, target_dir)
             
-            raise Exception(f"Shallow clone failed: {self.clone_failure(e.stderr, repo_location, e.returncode, target_dir)}")
+            raise Exception(f"Shallow clone failed: {self.clone_failure(e.stderr, repo_location, e.returncode, target_dir)}") from None
         except subprocess.TimeoutExpired:
             raise Exception("Shallow clone timed out") from None
     
@@ -503,7 +505,7 @@ class GitRepositoryManager:
             
         except subprocess.CalledProcessError as e:
             # Not str(e): it is the command line with the clone dir, and drops git's reason.
-            raise Exception(f"Minimal clone failed: {self.clone_failure(e.stderr, repo_location, e.returncode, target_dir)}")
+            raise Exception(f"Minimal clone failed: {self.clone_failure(e.stderr, repo_location, e.returncode, target_dir)}") from None
         except subprocess.TimeoutExpired:
             raise Exception("Minimal clone timed out") from None
     
@@ -647,24 +649,24 @@ class GitRepositoryManager:
         Returns:
             True if configuration was successful, False otherwise
         """
+        # _run_git in this manager's groups (bounded, killed on a cancel, stderr masked); the log line
+        # says git's reason (clone_failure), not CalledProcessError's text (the command line).
         try:
-            subprocess.run(
-                ["git", "config", "user.name", user_name],
-                cwd=repo_dir,
-                check=True
-            )
-            subprocess.run(
-                ["git", "config", "user.email", user_email],
-                cwd=repo_dir,
-                check=True
-            )
-            
-            self.logger.info(f"Git configured with user: {user_name} <{user_email}>")
-            return True
-            
-        except Exception as e:
-            self.logger.error(f"Failed to configure git user: {str(e)}")
+            for key, value in (("user.name", user_name), ("user.email", user_email)):
+                result = _run_git(["git", "-C", repo_dir, "config", key, value], 60, self.git_groups, text=True)
+                if result.returncode != 0:
+                    reason = self.clone_failure(result.stderr, "", result.returncode, repo_dir)
+                    self.logger.error(f"Failed to configure git user: git config {key} failed: {reason}")
+                    return False
+        except subprocess.TimeoutExpired as e:
+            self.logger.error(f"Failed to configure git user: git config timed out after {e.timeout:.0f} s")
             return False
+        except Exception as e:
+            self.logger.error(f"Failed to configure git user: {without_userinfo(e)}")
+            return False
+
+        self.logger.info(f"Git configured with user: {user_name} <{user_email}>")
+        return True
     
     def check_repository_permissions(self, repo_url: str) -> dict:
         """

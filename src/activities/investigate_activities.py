@@ -904,6 +904,23 @@ async def _git_job(groups: "_GitGroups", detail: str, fn, *args):
         raise
 
 
+def _hub_local_git(git_manager, groups: "_GitGroups", repo_url: str, repo_dir: str, args: list, failed: str = None):
+    """A local git command in the hub clone, run by _run_git in the hub job's groups (so within
+    GIT_LOCAL_TIMEOUT_SECONDS and the job's deadline, killed on a cancel, stderr masked by _safe_stderr
+    with repo_url's password). Call it through _git_job: it blocks. On a failure, "<failed>: <git's
+    reason>" (clone_failure, the dir as <clone dir>), never a CalledProcessError or TimeoutExpired,
+    whose text is the command line and which a logged traceback would print."""
+    failed = failed or f"git {args[0]} failed"
+    try:
+        result = _run_git(["git", "-C", repo_dir, *args], GIT_LOCAL_TIMEOUT_SECONDS, groups,
+                          text=True, url=repo_url)
+    except subprocess.TimeoutExpired as e:
+        raise Exception(f"{failed}: git timed out after {e.timeout:.0f} s; it was killed") from None
+    if result.returncode != 0 and not (args[0] == "commit" and "nothing to commit" in result.stdout):
+        raise Exception(f"{failed}: {git_manager.clone_failure(result.stderr, repo_url, result.returncode, repo_dir)}")
+    return result
+
+
 @activity.defn
 async def save_to_arch_hub(arch_files: list) -> dict:
     """
@@ -1014,7 +1031,8 @@ async def save_to_arch_hub(arch_files: list) -> dict:
                 pass
             
             # Configure git user (required for commits)
-            git_config_success = git_manager.configure_git_user(repo_dir, Config.GIT_USER_NAME, Config.GIT_USER_EMAIL)
+            git_config_success = await _git_job(groups, "git:configuring", git_manager.configure_git_user, repo_dir,
+                                                Config.GIT_USER_NAME, Config.GIT_USER_EMAIL)
             if not git_config_success:
                 raise Exception("Failed to configure git user")
             
@@ -1053,11 +1071,7 @@ async def save_to_arch_hub(arch_files: list) -> dict:
                 pass
             
             # Add all files
-            subprocess.run(
-                ["git", "add", "."],
-                cwd=repo_dir,
-                check=True
-            )
+            await _git_job(groups, "git:adding_files", _hub_local_git, git_manager, groups, repo_url, repo_dir, ["add", "."])
             
             # Create commit message with document names in title
             # Extract just the filenames for a cleaner commit message
@@ -1083,15 +1097,8 @@ async def save_to_arch_hub(arch_files: list) -> dict:
                 pass
             
             # Commit changes
-            commit_result = subprocess.run(
-                ["git", "commit", "-m", commit_message],
-                cwd=repo_dir,
-                capture_output=True,
-                text=True
-            )
-            
-            if commit_result.returncode != 0 and "nothing to commit" not in commit_result.stdout:
-                raise Exception(f"Failed to commit changes: {commit_result.stderr}")
+            await _git_job(groups, "git:committing", _hub_local_git, git_manager, groups, repo_url, repo_dir,
+                           ["commit", "-m", commit_message], "Failed to commit changes")
             
             # Send heartbeat before pushing
             try:
@@ -1102,7 +1109,8 @@ async def save_to_arch_hub(arch_files: list) -> dict:
             # Detect the current branch (not always "main")
             current_branch = git_manager.get_current_branch(repo_dir)
             if current_branch == "HEAD":  # detached or empty repo
-                subprocess.run(["git", "checkout", "-b", "main"], cwd=repo_dir, check=True)
+                await _git_job(groups, "git:pushing", _hub_local_git, git_manager, groups, repo_url, repo_dir,
+                               ["checkout", "-b", "main"])
                 current_branch = "main"
             activity.logger.info(f"Pushing to branch: {current_branch}")
 
