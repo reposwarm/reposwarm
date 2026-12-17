@@ -1733,7 +1733,7 @@ def _commit_gone(fetch, commit: str) -> bool:
         text = text.decode("utf-8", "replace")
     if fetch.returncode == 0 or _NOT_A_CLEAN_ANSWER.search(text):
         return False
-    for line in text.splitlines():
+    for line in text.split("\n"):  # git's own line breaks only (not U+2028, NEL, a lone CR)
         m = _GONE_LINE.match(line.strip())
         if m and m.group(1).lower() == commit.lower():  # git names the id as the fetch asked for it
             return True

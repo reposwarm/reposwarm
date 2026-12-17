@@ -121,9 +121,11 @@ def _run_git(cmd: list, timeout: float, groups: Optional[_GitGroups] = None, env
         if groups.stopped:
             raise RuntimeError("The clone was abandoned; no more git commands are run")
         env = {**(os.environ if env is None else env), "LC_ALL": "C", "LANGUAGE": "C"}
-        # errors="replace" in text mode: a server's non-UTF-8 bytes never raise UnicodeDecodeError.
+        # Bytes always: text mode would turn each CR into a line break before the scrub sees it (a
+        # token split by CRs, or a server line made to start a line). Decoded after the scrub, with
+        # errors="replace", so a server's non-UTF-8 bytes never raise UnicodeDecodeError.
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                env=env, text=text, errors="replace" if text else None, start_new_session=True)
+                                env=env, start_new_session=True)
         groups.procs[proc.pid] = proc
     try:
         try:
@@ -152,13 +154,23 @@ def _run_git(cmd: list, timeout: float, groups: Optional[_GitGroups] = None, env
             groups.procs.pop(proc.pid, None)
     if groups.stopped:
         raise RuntimeError("The clone was abandoned; its git command was killed")
-    return subprocess.CompletedProcess(cmd, proc.returncode, out, _safe_stderr(err, env, list(cmd) + ([url] if url else [])))
+    err = _safe_stderr(err, env, list(cmd) + ([url] if url else []))
+    if text:
+        out, err = out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
 # ANSI escape sequences (CSI, OSC, other ESC forms) and control bytes other than tab and line feed:
 # removed before masking, so a token split by one of them is joined again.
-_ANSI = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-_])?")
-_CONTROL_CHARS = [chr(c) for c in (*range(0x00, 0x09), *range(0x0b, 0x20), 0x7f)]
+_ANSI = re.compile(r"[\x9b\udc9b][0-?]*[ -/]*[@-~]"          # 8-bit CSI (as text, or a byte that is not UTF-8)
+                   r"|\x1b(?:\[[0-?]*[ -/]*[@-~]"          # CSI, any parameter bytes (`:`, `<=>?`)
+                   r"|[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)?"  # OSC, DCS, SOS, PM, APC strings
+                   r"|[ -/]+[0-~]"                         # nF: charset `(B`, `#8`
+                   r"|[0-~])?")                            # any other two-byte form
+# C0 (not tab or line feed), DEL, C1 (U+0080-U+009F, NEL among them) and the Unicode line and
+# paragraph separators (str.splitlines splits on them).
+_CONTROL_CHARS = [chr(c) for c in (*range(0x00, 0x09), *range(0x0b, 0x20), *range(0x7f, 0xa0), 0x2028, 0x2029,
+                                    *range(0xdc80, 0xdca0))]  # the last: C1 bytes that are not UTF-8
 _DROP_CONTROL = {ord(c): None for c in _CONTROL_CHARS}
 # Between two characters of a secret, a line break (and git's `remote: ` prefix of the next line)
 # is skipped, so a token split across lines is still masked.
@@ -178,8 +190,9 @@ def _cmd_url_secrets(cmd) -> set:
             parts = urlsplit(arg)
             if parts.password:
                 passwords.update({parts.password, unquote(parts.password)})
-        except ValueError:
-            continue
+        except ValueError:  # not parseable (e.g. `[h/x`): take `://user:password@` by hand
+            for found in re.findall(r"://[^/@:\s]*:([^@\s]*)@", arg):
+                passwords.update({found, unquote(found)})
     return passwords
 
 
@@ -188,7 +201,9 @@ def _percent_or_plain(secret: str) -> str:
     each char allowed to be split from the next by a line break (_GAP)."""
     parts = []
     for ch in secret:
-        alts = [re.escape(ch)] + ["%" + "".join(f"[{h.lower()}{h.upper()}]" if h.isalpha() else h for h in f"{b:02X}")
+        # A line break may also split one %XX escape.
+        alts = [re.escape(ch)] + ["%" + _GAP + _GAP.join(f"[{h.lower()}{h.upper()}]" if h.isalpha() else h
+                                                         for h in f"{b:02X}")
                                   for b in ch.encode("utf-8", "surrogateescape")]
         parts.append("(?:" + "|".join(alts) + ")" if len(alts) > 1 else alts[0])
     return _GAP.join(parts)
@@ -235,7 +250,7 @@ def _starts(secret: str, percent: bool) -> set:
     first, second = secret[0], secret[1:2]
     starts = {first + second, first + "\n"} if second else {first}
     if percent:
-        starts.add(first + "%")
+        starts.update({first + "%", "%\n"})
         code = f"%{first.encode('utf-8', 'surrogateescape')[0]:02X}"
         starts.update({code, code.lower(), code[:2] + code[2].lower(), code[:2].lower() + code[2]})
     return starts
@@ -273,7 +288,7 @@ def _safe_stderr(err, env: dict, cmd=None):
             if any(s[0] in t for s in starts) and any(s in t for s in starts):
                 t = pattern.sub("***", t)
         return t
-    if "\x1b" in text:
+    if "\x1b" in text or "\x9b" in text or "\udc9b" in text:
         text = _ANSI.sub("", text)
     text = text.translate(_DROP_CONTROL)
     text = mask(text)

@@ -279,9 +279,11 @@ class GitRepositoryManager:
         local_dir (the clone's dir) is shown as `<clone dir>`.
         """
         # _sanitize_error_message also masks the provider user names, as the clone error did before.
-        reason = self._sanitize_error_message(git_reason(stderr, returncode))
+        reason = git_reason(stderr, returncode)
         for path in sorted({local_dir, local_dir and os.path.realpath(local_dir)} - {None, ''}, key=len, reverse=True):
             reason = reason.replace(path, '<clone dir>')  # git names the dir in e.g. "Permission denied"
+        # After the dir: a user name that is part of the path would otherwise break the replace.
+        reason = self._sanitize_error_message(reason)
         low = reason.lower()
         if "authentication failed" in low:
             # A password in the URL is what git sent (it asks no helper then), so the
@@ -579,7 +581,10 @@ class GitRepositoryManager:
             }
             
         except Exception as e:
-            error_msg = self._sanitize_error_message(str(e))
+            error_msg = str(e)
+            for path in sorted({repo_dir, os.path.realpath(repo_dir)} - {''}, key=len, reverse=True):
+                error_msg = error_msg.replace(path, '<clone dir>')
+            error_msg = self._sanitize_error_message(error_msg)
             return {
                 "status": "failed",
                 "message": f"Push operation failed: {error_msg}",

@@ -622,6 +622,72 @@ def test_the_three_paths_that_now_show_server_text_mask_echoed_shapes(path, tmp_
     assert URLPW not in flat and URLPW[2:-2] not in flat, text
 
 
+# --- round 2: the blind helper's finds ---------------------------------------------------------
+
+HS = "ghp_FAKEfake1234567890abcdEFGH"
+
+
+@pytest.mark.parametrize("said", [
+    "%".join([""] + [f"{b:02X}" for b in HS.encode()])[:5] + "\n" + "%".join([""] + [f"{b:02X}" for b in HS.encode()])[5:],
+    HS[:10] + "\x1b[38:5:1m" + HS[10:], HS[:10] + "\x1b[>4;2m" + HS[10:], HS[:10] + "\x1bPq#0\x1b\\" + HS[10:],
+    HS[:10] + "\x1b(B" + HS[10:], HS[:10] + "\x1b#8" + HS[10:], HS[:10] + "\x85" + HS[10:], HS[:10] + "\u2028" + HS[10:],
+], ids=["split_in_pct_escape", "csi_colon", "csi_private", "dcs", "charset", "esc_hash", "nel", "u2028"])
+def test_the_helpers_split_shapes_are_masked(said):
+    out = gp._safe_stderr(f"remote: {said}\n", {"GITHUB_TOKEN": HS})
+    assert "FAKEfake" not in out and "***" in out, out
+
+
+def test_an_8bit_csi_in_bytes_is_removed_before_masking():
+    out = gp._safe_stderr(HS[:10].encode() + b"\x9b0m" + HS[10:].encode(), {"GITHUB_TOKEN": HS})
+    assert b"FAKEfake" not in out and b"***" in out, out
+
+
+def test_run_git_in_text_mode_masks_a_token_split_by_crs():
+    out = gp._run_git(["sh", "-c", f"printf '{HS[:10]}\\r\\r{HS[10:]}' >&2"], 10,
+                      env={**os.environ, "GITHUB_TOKEN": HS}, text=True).stderr
+    assert "FAKEfake" not in out and "***" in out, out
+
+
+def test_a_url_that_does_not_parse_still_has_its_password_masked():
+    out = gp._safe_stderr("pw fakeurlpw12345\n", {}, ["git", "clone", "https://u:fakeurlpw12345@[h/x"])
+    assert "fakeurlpw12345" not in out
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\x85", "\r"])
+def test_a_server_line_cannot_pose_as_gits_fatal_line(sep):
+    said = f"remote: progress{sep}fatal: remote error: upload-pack: not our ref {C}\n"
+    fetch = subprocess.CompletedProcess([], 128, "", gp._safe_stderr(said, {}))
+    assert not ia._commit_gone(fetch, C)
+
+
+def test_run_git_keeps_a_cr_from_making_a_fatal_line(tmp_path):
+    result = gp._run_git(["sh", "-c", f"printf 'remote: x\\rfatal: remote error: upload-pack: not our ref {C}\\n' >&2; "
+                          "exit 128"], 10, text=True)
+    assert not ia._commit_gone(result, C), result.stderr
+
+
+def test_a_push_error_hides_the_dir_also_when_git_cannot_start_and_with_a_user_name_in_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("BITBUCKET_USERNAME", "clones")
+    gone = tmp_path / "clones" / "repo1" / "gone"
+    result = gm.GitRepositoryManager(LOG).push_with_authentication(str(gone))
+    assert result["status"] == "failed" and str(tmp_path) not in result["message"], result
+    assert "<clone dir>" in result["message"], result
+
+
+def test_commit_gone_splits_only_on_gits_own_line_breaks():
+    for sep in ("\u2028", "\x85", "\r", "\x1c"):
+        fetch = subprocess.CompletedProcess([], 128, "", f"remote: x{sep}fatal: remote error: upload-pack: not our ref {C}\n")
+        assert not ia._commit_gone(fetch, C), repr(sep)
+
+
+def test_clone_failure_hides_the_dir_when_a_user_name_is_part_of_its_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("BITBUCKET_USERNAME", "clones")
+    d = str(tmp_path / "clones" / "repo1")
+    text = gm.GitRepositoryManager(LOG).clone_failure(f"fatal: could not create work tree dir '{d}': Permission denied",
+                                                      "https://git.example.invalid/o/r.git", 128, d)
+    assert "<clone dir>" in text and str(tmp_path) not in text, text
+
+
 def test_the_url_safe_base64_of_a_secret_is_masked():
     secret = "tok>>>???FAKE>>>???"  # its base64 holds `+` and `/`, so the URL-safe form differs
     for k in range(3):
@@ -642,7 +708,7 @@ def test_the_scrub_on_big_adversarial_input_stays_fast():
                  _b64(TOK.encode())[:-4] * 200_000):
         started = time.monotonic()
         gp._safe_stderr(text, env, ["git", "clone", f"https://u:{URLPW}@h/r"])
-        assert time.monotonic() - started < 10  # measured 0.4-0.9 s for 5 MB on the dev host
+        assert time.monotonic() - started < 10  # measured 0.01-0.47 s each (4-5 MB) on the dev host
 
 
 # --- round 2: CommitGone only from git's own fatal line naming the run's commit (M2) -------------
