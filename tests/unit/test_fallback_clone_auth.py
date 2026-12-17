@@ -59,7 +59,7 @@ def only_a_github_token(monkeypatch):
 def _record(monkeypatch, fail_fetch=False):
     calls = []
 
-    def run_git(cmd, timeout, groups=None, env=None, text=False):
+    def run_git(cmd, timeout, groups=None, env=None, text=False, url=None):
         calls.append(SimpleNamespace(cmd=list(cmd), env=dict(env or {}), groups=groups, timeout=timeout))
         code = 128 if fail_fetch and ("clone" in cmd or "fetch" in cmd) else 0
         return subprocess.CompletedProcess(cmd, code, "", "fatal: nope" if code else "")
@@ -147,7 +147,7 @@ def test_activity_minimal_remote_is_the_plain_url(monkeypatch, tmp_path):
 def test_checkout_commit_fetch_uses_the_same_rule(monkeypatch, tmp_path):
     calls = []
 
-    def run_git(cmd, timeout, groups=None, env=None, text=False):
+    def run_git(cmd, timeout, groups=None, env=None, text=False, url=None):
         calls.append(SimpleNamespace(cmd=list(cmd), env=dict(env or {})))
         # A checkout fails until a fetch ran just before it, so each call fetches.
         fetched = len(calls) > 1 and "fetch" in calls[-2].cmd

@@ -74,10 +74,11 @@ def test_a_kill_landing_after_git_was_reaped_sends_no_signal(pids, killpg_calls,
     assert killpg_calls == []
 
 
-def test_an_error_after_git_was_reaped_sends_no_signal(pids, killpg_calls):
-    """communicate() raises after its wait() (output that is not UTF-8): the except path sends nothing."""
-    with pytest.raises(UnicodeDecodeError):
-        git_process._run_git(sh(pids, r"printf '\377\376'"), 10, text=True)
+def test_output_that_is_not_utf8_neither_raises_nor_signals(pids, killpg_calls):
+    """Text mode decodes with errors="replace" (CORE-23): bytes that are not UTF-8 never raise
+    UnicodeDecodeError (before, communicate() raised after its wait()), and nothing is signalled."""
+    result = git_process._run_git(sh(pids, r"printf '\377\376'"), 10, text=True)
+    assert result.stdout == "\ufffd\ufffd"
     assert killpg_calls == []
 
 

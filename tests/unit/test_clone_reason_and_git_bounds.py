@@ -328,7 +328,7 @@ def test_pull_and_push_use_the_one_host_rule_through_the_env(step, tmp_path, mon
     monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
     calls = []
 
-    def run_git(cmd, timeout, groups=None, env=None, text=False):
+    def run_git(cmd, timeout, groups=None, env=None, text=False, url=None):
         calls.append((list(cmd), dict(env or {}), timeout))
         return subprocess.CompletedProcess(cmd, 0, "", "")
     monkeypatch.setattr(gm, "_run_git", run_git)
@@ -518,3 +518,237 @@ def test_a_rejected_push_keeps_gits_rejected_line(tmp_path):
     subprocess.run([REAL_GIT, "-C", str(a), "push", "-q", "origin", "main"], check=True, capture_output=True)
     result = gm.GitRepositoryManager(LOG).push_with_authentication(str(b), "main")
     assert result["status"] == "failed" and "! [rejected]" in result["message"]
+
+
+# --- round 2: the one scrub (_safe_stderr) for server-echoed secret shapes (M1) -------------------
+
+from utils import git_process as gp  # noqa: E402
+
+TOK = "glpat-FAKE/p4+tok=="  # fake; has chars that %-encoding and base64 change
+URLPW = "pw-FAKE+core23/x"  # fake
+
+
+def _b64(b, urlsafe=False, pad=True):
+    import base64
+    out = (base64.urlsafe_b64encode if urlsafe else base64.b64encode)(b).decode()
+    return out if pad else out.rstrip("=")
+
+
+def _shapes():
+    from urllib.parse import quote
+    t = TOK.encode()
+    q = quote(TOK, safe="")
+    return {
+        "plain": TOK,
+        "pct_upper": q,
+        "pct_lower_hex": q.replace("%2F", "%2f").replace("%2B", "%2b").replace("%3D", "%3d"),
+        "pct_partial": q.replace("%2F", "/"),
+        "b64_oauth2": "Basic " + _b64(b"oauth2:" + t),
+        "b64_x_access_token": "Basic " + _b64(b"x-access-token:" + t),
+        "b64_env_user": "Basic " + _b64(b"bbuser-FAKE:" + t),
+        "b64_bare": _b64(t),
+        "b64_urlsafe_nopad": _b64(t, urlsafe=True, pad=False),
+        "b64_offset1": _b64(b"Q" + t + b"zz"),
+        "b64_offset2": _b64(b"QQ" + t + b"zz"),
+        "ansi_split": TOK[:6] + "\x1b[31m" + TOK[6:],
+        "nul_split": TOK[:6] + "\x00" + TOK[6:],
+        "cr_split": TOK[:6] + "\r" + TOK[6:],
+        "line_split": TOK[:6] + "\nremote: " + TOK[6:],
+        "b64_line_split": (lambda e: e[:10] + "\nremote: " + e[10:])(_b64(b"oauth2:" + t)),
+        "b64_urlsafe_in_header": _b64(b"oauth2:" + t, urlsafe=True),
+        "pct_from_second_char": TOK[0] + "".join(f"%{b:02X}" for b in t[1:]),
+    }
+
+
+@pytest.mark.parametrize("shape", sorted(_shapes()))
+def test_the_scrub_masks_every_echoed_shape_of_a_secret(shape):
+    env = {"GITLAB_TOKEN": TOK, "BITBUCKET_USERNAME": "bbuser-FAKE"}
+    out = gp._safe_stderr(f"remote: token {_shapes()[shape]} refused\nfatal: Authentication failed\n", env)
+    flat = out.replace("\nremote: ", "").replace("\n", "")
+    from urllib.parse import unquote
+    bare = _b64(TOK.encode())[2:-4]
+    for needle in (TOK, TOK[4:-4], "p4%2Btok", "p4%2btok", bare, bare.replace("+", "-").replace("/", "_")):
+        assert needle not in flat, (shape, out)
+    assert TOK[4:-4] not in unquote(flat), (shape, out)
+    assert "***" in out and "fatal: Authentication failed" in out
+
+
+@pytest.mark.parametrize("where", ["argv", "url"])
+def test_the_scrub_masks_the_urls_own_password_bare_and_encoded(where):
+    from urllib.parse import quote
+    url = f"https://u-FAKE:{quote(URLPW, safe='')}@git.example.invalid/o/r.git"
+    cmd = ["git", "clone", "--", url, "/x"] if where == "argv" else ["git", "fetch", "origin"]
+    for echoed in (URLPW, quote(URLPW, safe=""), _b64(f"u-FAKE:{URLPW}".encode())):
+        result = gp._safe_stderr(f"remote: bad password {echoed}\n", {}, cmd + ([url] if where == "url" else []))
+        assert URLPW not in result and quote(URLPW, safe="") not in result and "***" in result, (echoed, result)
+
+
+def test_run_git_masks_the_origin_password_it_is_given(tmp_path):
+    script = tmp_path / "say.sh"
+    script.write_text(f"#!/bin/sh\necho 'remote: pw {URLPW}' >&2\nexit 1\n")
+    script.chmod(0o755)
+    from urllib.parse import quote
+    out = gp._run_git([str(script)], 10, text=True, url=f"https://u:{quote(URLPW, safe='')}@h.invalid/r.git").stderr
+    assert URLPW not in out and "***" in out
+
+
+@pytest.mark.parametrize("path", ["pinned_fetch", "manager_minimal", "activity_minimal_step"])
+def test_the_three_paths_that_now_show_server_text_mask_echoed_shapes(path, tmp_path, monkeypatch):
+    """This PR newly routes git's text onto these paths: each echoed shape stays masked there."""
+    bin_dir = tmp_path / "fb"
+    bin_dir.mkdir()
+    said = tmp_path / "said.txt"  # git's stderr, written byte for byte (no printf escapes)
+    said.write_bytes(("".join(f"remote: {v}\n" for v in [*_shapes().values(), URLPW]) + "fatal: refused\n").encode())
+    (bin_dir / "git").write_text(
+        "#!/bin/bash\nfor a in \"$@\"; do case \"$a\" in fetch|init) cat '" + str(said) + "' >&2; "
+        "exit 128;; esac; done\n" + f"exec {REAL_GIT} \"$@\"\n")
+    (bin_dir / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("GITLAB_TOKEN", TOK)
+    monkeypatch.setenv("BITBUCKET_USERNAME", "bbuser-FAKE")
+    from urllib.parse import quote
+    url = f"https://u-FAKE:{quote(URLPW, safe='')}@git.example.invalid/o/r.git"  # its password echoed too
+    if path == "pinned_fetch":
+        clone = tmp_path / "c"
+        subprocess.run([REAL_GIT, "init", "-q", str(clone)], check=True)
+        call = lambda: ia._checkout_commit(url, str(clone), "a" * 40)  # noqa: E731
+    elif path == "manager_minimal":
+        call = lambda: gm.GitRepositoryManager(LOG)._minimal_clone_fallback(url, str(tmp_path / "m"))  # noqa: E731
+    else:
+        call = lambda: ia._minimal_clone_repository(url, str(tmp_path / "a"), logger=LOG)  # noqa: E731
+    text = _err(call)
+    flat = text.replace("; remote: ", "").replace(" ", "")
+    assert "remote:" in text and TOK not in flat and TOK[4:-4] not in flat and "p4%2Btok" not in flat, text
+    assert URLPW not in flat and URLPW[2:-2] not in flat, text
+
+
+def test_the_url_safe_base64_of_a_secret_is_masked():
+    secret = "tok>>>???FAKE>>>???"  # its base64 holds `+` and `/`, so the URL-safe form differs
+    for k in range(3):
+        safe = _b64(b"x" * k + secret.encode(), urlsafe=True, pad=False)
+        assert "-" in safe and "_" in safe
+        out = gp._safe_stderr(f"remote: {safe}\n", {"GITHUB_TOKEN": secret})
+        assert safe[4:-4] not in out and "***" in out, (k, out)
+
+
+def test_a_secret_read_with_a_trailing_newline_is_masked_without_it():
+    out = gp._safe_stderr(f"remote: token {TOK} refused\n", {"GITLAB_TOKEN": TOK + "\n"})
+    assert TOK not in out and out == "remote: token *** refused\n"
+
+
+def test_the_scrub_on_big_adversarial_input_stays_fast():
+    env = {"GITLAB_TOKEN": TOK, "GITHUB_TOKEN": "ghp_FAKE" + "A" * 32, "BITBUCKET_USERNAME": "bbuser-FAKE"}
+    for text in ("%67%6c" * 800_000, (TOK[:-3] + "\n") * 250_000, "\nremote: " * 500_000, "\x1b[" * 2_000_000,
+                 _b64(TOK.encode())[:-4] * 200_000):
+        started = time.monotonic()
+        gp._safe_stderr(text, env, ["git", "clone", f"https://u:{URLPW}@h/r"])
+        assert time.monotonic() - started < 10  # measured 0.4-0.9 s for 5 MB on the dev host
+
+
+# --- round 2: CommitGone only from git's own fatal line naming the run's commit (M2) -------------
+
+C = "a" * 40
+
+
+@pytest.mark.parametrize("code, stderr, gone", [
+    (128, f"remote: not our ref {C}\nfatal: Authentication failed for 'https://h/r.git/'\n", False),       # (a)
+    (128, "remote: couldn't find remote ref\nfatal: unable to access 'https://h/r.git/': The requested URL "
+          "returned error: 403\n", False),                                                                 # (b)
+    (128, "remote: hint: no such remote ref\nfatal: the remote end hung up unexpectedly\n", False),         # (c)
+    (128, f"fatal: remote error: upload-pack: not our ref {'b' * 40}\n", False),                            # (d)
+    (0, "", False),                                                                                        # exit 0
+    (128, f"remote: fatal: remote error: upload-pack: not our ref {C}\n", False),                          # remote: line
+    (128, f"error: Server does not allow request for unadvertised object {C}\n", False),                   # S5
+    (128, f"fatal: remote error: upload-pack: not our ref {C}\nfatal: early EOF\n", False),                # network sign
+    (128, f"fatal: remote error: upload-pack: not our ref {C}\n", True),
+    (128, f"fatal: git upload-pack: not our ref {C}\nfatal: remote error: upload-pack: not our ref {C}\n", True),
+    (128, f"fatal: couldn't find remote ref {C}\n", True),
+    (128, f"fatal: remote error: upload-pack: not our ref {C.upper()}\n", True),                     # id case
+])
+def test_commit_gone_only_from_gits_fatal_line_naming_the_runs_commit(code, stderr, gone, tmp_path, monkeypatch):
+    from temporalio.exceptions import ApplicationError
+    clone = _clone_lacking_commit(tmp_path, "https://git.example.invalid/o/r.git")
+    real = ia._run_git
+
+    def fake_fetch(cmd, *a, **k):
+        if "fetch" in cmd:
+            return subprocess.CompletedProcess(cmd, code, "", stderr)
+        return real(cmd, *a, **k)
+    monkeypatch.setattr(ia, "_run_git", fake_fetch)
+    with pytest.raises(Exception) as e:
+        ia._checkout_commit("https://git.example.invalid/o/r.git", clone, C)
+    if gone:
+        assert isinstance(e.value, ApplicationError) and e.value.type == ia.COMMIT_GONE
+    else:
+        assert type(e.value) is Exception and str(e.value).startswith(f"{PREFIX}: the fetch of commit {C} failed")
+
+
+# --- round 2: S1-S3 --------------------------------------------------------------------------------
+
+def test_non_utf8_git_output_never_raises(tmp_path):
+    script = tmp_path / "latin1.sh"
+    script.write_text("#!/bin/sh\nprintf 'remote: caf\\351\\n' >&2\nprintf 'ok \\377\\n'\nexit 0\n")
+    script.chmod(0o755)
+    result = gp._run_git([str(script)], 10, text=True)
+    assert result.returncode == 0 and "caf\ufffd" in result.stderr and "\ufffd" in result.stdout
+
+
+def test_an_update_whose_server_prints_latin1_still_succeeds(tmp_path, monkeypatch):
+    repo = _repo_with_origin(tmp_path, "https://git.example.invalid/o/r.git")
+    bin_dir = tmp_path / "fb"
+    bin_dir.mkdir()
+    (bin_dir / "git").write_text("#!/bin/bash\ncase \" $* \" in *' fetch -v -- origin '*|*' pull -v -- origin '*) "
+                                 "printf 'remote: caf\\351\\n' >&2; exit 0;; esac\n" + f"exec {REAL_GIT} \"$@\"\n")
+    (bin_dir / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    assert gm.GitRepositoryManager(LOG)._update_repository(repo, "https://git.example.invalid/o/r.git") == repo
+
+
+def _fake_git_says(tmp_path, monkeypatch, line):
+    bin_dir = tmp_path / "fs"
+    bin_dir.mkdir(exist_ok=True)
+    (bin_dir / "git").write_text(f"#!/bin/sh\nprintf '%s\\n' \"{line}\" >&2\nexit 128\n")
+    (bin_dir / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+
+def test_a_provider_user_name_in_gits_text_is_masked(tmp_path, monkeypatch):
+    monkeypatch.setenv("BITBUCKET_USERNAME", "bb-user-FAKE")
+    monkeypatch.setenv("BITBUCKET_APP_PASSWORD", "bb-pass-FAKE")
+    _fake_git_says(tmp_path, monkeypatch, "fatal: user bb-user-FAKE is not allowed")
+    text = _err(lambda: ia._shallow_clone_repository("https://bitbucket.org/o/r.git", str(tmp_path / "s"), logger=LOG))
+    assert "bb-user-FAKE" not in text and text == "Shallow clone failed: fatal: user *** is not allowed"
+
+
+def test_a_credential_applies_but_git_still_asks_for_a_user_name(tmp_path, monkeypatch):
+    """e.g. a redirect to another host, where the helper (scoped to the origin) is not asked: the text is
+    git's own line, without the no-credential sentence and without a provider."""
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_FAKE-core23")
+    line = "fatal: could not read Username for 'https://other.example.invalid': terminal prompts disabled"
+    _fake_git_says(tmp_path, monkeypatch, line)
+    text = _err(lambda: ia._shallow_clone_repository("https://github.com/o/r.git", str(tmp_path / "s"), logger=LOG))
+    assert text == f"Shallow clone failed: {line}"
+
+
+@pytest.mark.parametrize("origin, passed, gets", [("https://github.com/o/r.git", "https://evil.example/o/r.git", True),
+                                                  ("https://evil.example/o/r.git", "https://github.com/o/r.git", False)])
+def test_pull_takes_the_credential_from_the_origin_not_the_passed_url(origin, passed, gets, tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
+    envs = []
+
+    def run_git(cmd, timeout, groups=None, env=None, text=False, url=None):
+        envs.append(dict(env or {}))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    monkeypatch.setattr(gm, "_run_git", run_git)
+    gm.GitRepositoryManager(LOG)._update_repository(_repo_with_origin(tmp_path, origin), passed)
+    assert envs and all((e.get(gm._ENV_PASS) == TOKEN) is gets for e in envs)
+
+
+def test_a_push_error_names_the_clone_dir_not_its_path(tmp_path, monkeypatch):
+    repo = _repo_with_origin(tmp_path, "https://git.example.invalid/o/r.git")
+
+    def run_git(cmd, timeout, groups=None, env=None, text=False, url=None):
+        return subprocess.CompletedProcess(cmd, 1, "", f"error: unable to write {repo}/.git/refs/x\n")
+    monkeypatch.setattr(gm, "_run_git", run_git)
+    result = gm.GitRepositoryManager(LOG).push_with_authentication(repo)
+    assert result["message"] == "Failed to push changes: error: unable to write <clone dir>/.git/refs/x"

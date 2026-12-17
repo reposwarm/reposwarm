@@ -339,7 +339,8 @@ class GitRepositoryManager:
             end = time.monotonic() + GIT_PULL_TIMEOUT_SECONDS
             for step in ('fetch', 'pull'):
                 try:
-                    self._git(['git', '-C', repo_dir, step, '-v', '--', 'origin'], end - time.monotonic(), env)
+                    self._git(['git', '-C', repo_dir, step, '-v', '--', 'origin'], end - time.monotonic(), env,
+                              url=repo.remotes.origin.url)
                 except subprocess.CalledProcessError as e:
                     # git's reason, without the command line and its -C <dir> (as GitPython raised it before)
                     reason = self.clone_failure(e.stderr, repo.remotes.origin.url, e.returncode, repo_dir)
@@ -408,9 +409,10 @@ class GitRepositoryManager:
             # Not str(e): it quotes the command, whose URL may hold a password.
             raise Exception(f"Git clone timed out after {e.timeout:.0f} s") from None
 
-    def _git(self, cmd: list, timeout: float, env=None, error=subprocess.CalledProcessError):
-        """One clone command in this manager's git groups; a non-zero exit raises error(code, cmd, ., stderr)."""
-        result = _run_git(cmd, timeout, self.git_groups, env=env, text=True)
+    def _git(self, cmd: list, timeout: float, env=None, error=subprocess.CalledProcessError, url=None):
+        """One clone command in this manager's git groups; a non-zero exit raises error(code, cmd, ., stderr).
+        url: the remote's URL when cmd names it only as `origin` (its password is masked too)."""
+        result = _run_git(cmd, timeout, self.git_groups, env=env, text=True, url=url)
         if result.returncode != 0:
             if error is subprocess.CalledProcessError:
                 raise error(result.returncode, cmd, result.stdout, result.stderr)
@@ -466,19 +468,19 @@ class GitRepositoryManager:
         
         try:
             git_c = ['git', '-C', target_dir]
-            self._git(git_c + ['init'], 60)
+            self._git(git_c + ['init'], 60, url=repo_location)
             
             safe_url = self._sanitize_url_for_logging(repo_location)
             self.logger.debug(f"Adding remote origin: {safe_url}")
-            self._git(git_c + ['remote', 'add', '--', 'origin', repo_location], 60)
+            self._git(git_c + ['remote', 'add', '--', 'origin', repo_location], 60, url=repo_location)
             
             # Configure git to minimize memory usage
-            self._git(git_c + ['config', 'core.compression', '0'], 60)
-            self._git(git_c + ['config', 'http.postBuffer', '524288000'], 60)
-            self._git(git_c + ['config', 'pack.windowMemory', '10m'], 60)
-            self._git(git_c + ['config', 'pack.packSizeLimit', '100m'], 60)
-            self._git(git_c + ['config', 'core.packedGitLimit', '128m'], 60)
-            self._git(git_c + ['config', 'core.packedGitWindowSize', '128m'], 60)
+            self._git(git_c + ['config', 'core.compression', '0'], 60, url=repo_location)
+            self._git(git_c + ['config', 'http.postBuffer', '524288000'], 60, url=repo_location)
+            self._git(git_c + ['config', 'pack.windowMemory', '10m'], 60, url=repo_location)
+            self._git(git_c + ['config', 'pack.packSizeLimit', '100m'], 60, url=repo_location)
+            self._git(git_c + ['config', 'core.packedGitLimit', '128m'], 60, url=repo_location)
+            self._git(git_c + ['config', 'core.packedGitWindowSize', '128m'], 60, url=repo_location)
             
             # Fetch with minimal data - using blob:none for lazy loading
             fetch_cmd = [
@@ -489,10 +491,10 @@ class GitRepositoryManager:
                 'origin', 'HEAD'
             ]
             
-            self._git(git_c + fetch_cmd[1:], 600, env)
+            self._git(git_c + fetch_cmd[1:], 600, env, url=repo_location)
             
             # Checkout the fetched branch
-            self._git(git_c + ['checkout', 'FETCH_HEAD'], 600, env)
+            self._git(git_c + ['checkout', 'FETCH_HEAD'], 600, env, url=repo_location)
             
             self.logger.info(f"Repository successfully cloned with minimal strategy to: {target_dir}")
             return target_dir
@@ -532,6 +534,7 @@ class GitRepositoryManager:
         never embedded in URLs or written to git config.
         """
         auth_env = {}
+        current_url = ''
         try:
             # Get current remote URL
             result = subprocess.run(
@@ -553,14 +556,15 @@ class GitRepositoryManager:
             # their job deadline and kill() apply. stderr comes back masked and capped (_safe_stderr).
             try:
                 push_result = _run_git(["git", "-C", repo_dir, "push", "origin", branch], GIT_PUSH_TIMEOUT_SECONDS,
-                                       self.git_groups, env={**os.environ, **auth_env}, text=True)
+                                       self.git_groups, env={**os.environ, **auth_env}, text=True, url=current_url)
             except subprocess.TimeoutExpired:
                 message = (f"Failed to push changes: git push timed out (bound {GIT_PUSH_TIMEOUT_SECONDS} s, or "
                            "the job's deadline when sooner); its git commands were killed")
                 return {"status": "failed", "message": message, "error": message}
 
             if push_result.returncode != 0:
-                error_msg = self._sanitize_error_message(git_reason(push_result.stderr, push_result.returncode))
+                # The one clone text (git's reason, the credential wordings, the dir as <clone dir>)
+                error_msg = self.clone_failure(push_result.stderr, current_url, push_result.returncode, repo_dir)
                 return {
                     "status": "failed",
                     "message": f"Failed to push changes: {error_msg}",

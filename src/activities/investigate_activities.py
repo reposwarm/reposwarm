@@ -1687,21 +1687,21 @@ def _checkout_commit(repo_url: str, repo_path: str, commit: str, groups: Optiona
         raise _non_retryable(f"Not a commit id: {commit!r}")
     env = _git_env_for(repo_url)
     checkout = ["git", "-C", repo_path, "checkout", "-q", "--detach", commit]
-    if _run_git(checkout, GIT_LOCAL_TIMEOUT_SECONDS, groups, env=env).returncode == 0:
+    if _run_git(checkout, GIT_LOCAL_TIMEOUT_SECONDS, groups, env=env, url=repo_url).returncode == 0:
         return
     fetch = _run_git(["git", "-C", repo_path, "fetch", "-q", "--depth", "1", "origin", commit],
-                     GIT_FETCH_TIMEOUT_SECONDS, groups, env=env, text=True)
-    result = _run_git(checkout, GIT_LOCAL_TIMEOUT_SECONDS, groups, env=env, text=True)
+                     GIT_FETCH_TIMEOUT_SECONDS, groups, env=env, text=True, url=repo_url)
+    result = _run_git(checkout, GIT_LOCAL_TIMEOUT_SECONDS, groups, env=env, text=True, url=repo_url)
     if result.returncode != 0:
         # The commit is here but its checkout failed (a refused credential for a lazy blob
         # fetch, a full disk): retryable, and not "gone". GIT_NO_LAZY_FETCH: only look locally.
         here = ["git", "-C", repo_path, "cat-file", "-e", f"{commit}^{{commit}}"]
         if _run_git(here, GIT_LOCAL_TIMEOUT_SECONDS, groups, env={**env, "GIT_NO_LAZY_FETCH": "1"}).returncode == 0:
             raise Exception(f"Checkout of commit {commit} failed: {_clone_failure(repo_url, result.stderr, result.returncode, repo_path)}")
-        if fetch.returncode != 0 and not _GONE.search(fetch.stderr or ""):
-            # Not here, and the server did not say it is gone (a refused or missing credential, no
-            # connection, a dropped connection, a 5xx, a killed fetch): retryable with git's reason.
-            # CommitGone (non-retryable) needs the server's own "not our ref" answer.
+        if not _commit_gone(fetch, commit):
+            # Not here, and git did not say the server lacks this commit (a refused or missing
+            # credential, no connection, a dropped connection, a 5xx, a killed fetch, a fetch that
+            # exited 0): retryable with git's reason. CommitGone is non-retryable.
             raise Exception(f"Failed to clone repository: the fetch of commit {commit} failed: "
                             f"{_clone_failure(repo_url, fetch.stderr, fetch.returncode, repo_path)}")
         from temporalio.exceptions import ApplicationError
@@ -1714,10 +1714,30 @@ def repo_name_for_log(repo_url: str) -> str:
 
 
 COMMIT_GONE = "CommitGone"  # a re-clone cannot check out the run's commit (force-push, deleted branch)
-# The server's answer that it does not have the commit (upload-pack's "not our ref", and the forms of
-# older protocol versions and servers). Only this makes a failed fetch of the run's commit CommitGone.
-_GONE = re.compile(r"not our ref|couldn't find remote ref|no such remote ref|unadvertised object",
-                   re.IGNORECASE)
+# git's own fatal line that the server does not have a commit: `fatal: [remote error: ][git ]upload-pack:
+# not our ref <id>` or `fatal: couldn't find remote ref <id>`. A `remote:` line never counts.
+_GONE_LINE = re.compile(r"fatal: (?:remote error: )?(?:git )?(?:upload-pack: )?(?:not our ref|couldn't find remote ref) "
+                        r"([0-9a-fA-F]{7,64})(?![0-9a-fA-F])")
+# Any of these in the same text means the fetch did not get a clean answer: it stays retryable.
+_NOT_A_CLEAN_ANSWER = re.compile(
+    r"could not read (?:username|password)|authentication failed|unable to access|returned error|rpc failed"
+    r"|remote end hung up|early eof|could not resolve|connection (?:refused|reset|timed out)|timed out"
+    r"|unable to connect|\bssl\b|\btls\b|\bproxy\b", re.IGNORECASE)
+
+
+def _commit_gone(fetch, commit: str) -> bool:
+    """CommitGone only from a failed fetch whose git `fatal:` line names this run's commit as not on the
+    server, with no credential, HTTP-error or network sign anywhere in the text."""
+    text = fetch.stderr or ""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    if fetch.returncode == 0 or _NOT_A_CLEAN_ANSWER.search(text):
+        return False
+    for line in text.splitlines():
+        m = _GONE_LINE.match(line.strip())
+        if m and m.group(1).lower() == commit.lower():  # git names the id as the fetch asked for it
+            return True
+    return False
 
 
 def _clone_repository_sync(repo_url: str, repo_name: str, repo_dir: Optional[str] = None,
@@ -1887,7 +1907,7 @@ def _minimal_clone_repository(repo_url: str, target_dir: str, logger=None,
     auth_env = _git_env_for(repo_url)
 
     def run(args, timeout=60, env=None):  # killable, within the clone job's deadline; check=True as before
-        result = _run_git(git_c + args, timeout, groups, env=env, text=True)
+        result = _run_git(git_c + args, timeout, groups, env=env, text=True, url=repo_url)
         if result.returncode != 0:
             # git's reason, not CalledProcessError's text (the command, no reason)
             raise Exception(f"Minimal clone failed at git {args[0]}: {_clone_failure(repo_url, result.stderr, result.returncode, target_dir)}")
@@ -1916,7 +1936,7 @@ def _minimal_clone_repository(repo_url: str, target_dir: str, logger=None,
     ]
 
     try:
-        result = _run_git(git_c + fetch_cmd[1:], 600, groups, env=auth_env, text=True)
+        result = _run_git(git_c + fetch_cmd[1:], 600, groups, env=auth_env, text=True, url=repo_url)
     except subprocess.TimeoutExpired:
         raise Exception("Minimal fetch timed out") from None
 
