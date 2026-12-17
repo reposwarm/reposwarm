@@ -620,7 +620,8 @@ async def _read_registered_rows() -> list:
     # default pool may be full of model calls and clones, which would starve the read.
     # shortcut: on overrun the thread is not stopped; it ends after its current page (or
     # SSM/client set-up) returns, at the next deadline check, and until then a next read waits
-    # for it (cycles are hours apart). Upgrade: a boto3 read timeout.
+    # for it (cycles are hours apart). Each call is bounded by dynamodb_client.BOTO_CONFIG
+    # (5 s connect, 15 s read per try, 2 tries).
     job = asyncio.get_running_loop().run_in_executor(
         _REPOS_READ_EXECUTOR, lambda: get_dynamodb_client().list_registered_repos(deadline))
     job.add_done_callback(lambda j: j.cancelled() or j.exception())  # a late error is not "never retrieved"
@@ -668,6 +669,69 @@ async def read_repos_config() -> dict:
     repositories = _daily_repos((row.get("repository_name"), row) for row in rows)
     activity.logger.info(f"Read {len(repositories)} registered repositories from the table ({len(rows)} rows)")
     return {"repositories": repositories}
+
+
+# The daily parent asks this before each chunk; its start-to-close is 30 s.
+OPEN_RUNS_BUDGET_SECONDS = 20
+OPEN_RUNS_MAX = 500
+_OPEN_RUNS_QUERY = "WorkflowType = 'InvestigateSingleRepoWorkflow' AND ExecutionStatus = 'Running'"
+
+
+def _start_repo_name(event) -> Optional[str]:
+    """repo_name from a run's start event: its first input is a JSON request object."""
+    payloads = event.workflow_execution_started_event_attributes.input.payloads
+    if not payloads or payloads[0].metadata.get("encoding") != b"json/plain":
+        return None
+    try:
+        request = json.loads(payloads[0].data)
+    except ValueError:
+        return None
+    name = request.get("repo_name") if isinstance(request, dict) else None
+    return name if isinstance(name, str) else None
+
+
+@activity.defn
+async def list_open_single_runs(repo_names: list) -> dict:
+    """Which of repo_names has an open InvestigateSingleRepoWorkflow run: {"runs": {repo_name: workflow_id}}.
+
+    repo_name is the key a run writes its docs and metadata under, whoever started it (the
+    API, the CLI client, another daily run). A run whose input has no repo_name is left out.
+    On an error or past OPEN_RUNS_BUDGET_SECONDS it returns what it found with a "warning"; the
+    caller then starts the repos it did not find, as before this check.
+    """
+    import time
+    deadline = time.monotonic() + OPEN_RUNS_BUDGET_SECONDS
+    client = activity.client()
+    wanted = {n for n in repo_names if isinstance(n, str)}
+    runs: dict = {}
+
+    async def scan():
+        seen = 0
+        async for execution in client.list_workflows(_OPEN_RUNS_QUERY, page_size=100):
+            seen += 1
+            if seen > OPEN_RUNS_MAX:
+                return f"more than {OPEN_RUNS_MAX} open runs; only the first {OPEN_RUNS_MAX} were checked"
+            handle = client.get_workflow_handle(execution.id, run_id=execution.run_id)
+            async for event in handle.fetch_history_events(page_size=1):
+                name = _start_repo_name(event)
+                if name in wanted:
+                    runs.setdefault(name, without_userinfo(execution.id, 300))
+                break  # the start event is the first one
+            if time.monotonic() > deadline:
+                raise TimeoutError
+        return None
+
+    try:
+        note = await asyncio.wait_for(scan(), OPEN_RUNS_BUDGET_SECONDS)
+    except (TimeoutError, asyncio.TimeoutError):
+        note = f"listing the open runs took longer than {OPEN_RUNS_BUDGET_SECONDS} s"
+    except Exception as e:
+        # The type only: an RPC error's text may quote a run's id or input.
+        note = f"could not list the open runs: {type(e).__name__}"
+    if note:
+        activity.logger.warning(f"Open-run check: {note}; repos not found open start as before")
+        return {"warning": note, "runs": runs}
+    return {"runs": runs}
 
 
 def _read_repos_file() -> dict:
@@ -1675,7 +1739,11 @@ def _clone_repository_sync(repo_url: str, repo_name: str, repo_dir: Optional[str
         activity.logger.error(f"Failed to clone repository {repo_name}: {without_userinfo(e)}")
         # from None: the chained error's own text (a git command line or stderr) would reach
         # the failure and the SDK's traceback log unscrubbed.
-        raise Exception(f"Failed to clone repository: {without_userinfo(e)}") from None
+        message = without_userinfo(e)
+        # The git manager's own errors already start with the prefix: say it once (R9-1).
+        if not message.startswith("Failed to clone repository"):
+            message = f"Failed to clone repository: {message}"
+        raise Exception(message) from None
 
 
 def _shallow_clone_repository(repo_url: str, target_dir: str, depth: int = 1, logger=None,

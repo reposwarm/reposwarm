@@ -3,8 +3,8 @@
 from pydantic import ValidationError
 from temporalio import workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ApplicationError
-from activities.investigate_activities import read_repos_config, update_repos_list
+from temporalio.exceptions import ActivityError, ApplicationError, WorkflowAlreadyStartedError
+from activities.investigate_activities import list_open_single_runs, read_repos_config, update_repos_list
 from workflows.investigate_single_repo_workflow import InvestigateSingleRepoWorkflow
 from workflow_config import WorkflowConfig
 from utils.log_safety import without_userinfo
@@ -26,6 +26,10 @@ logger = logging.getLogger(__name__)
 # Before, each failed child was retried twice at once (3 child runs ~31 s apart for a repo whose
 # clone always fails, each with the URL in its history; R7-3).
 CHILD_ONE_ATTEMPT_PATCH = "core-18-daily-child-one-attempt"
+# Before each chunk, the parent asks which of its repos already has an open single run (an API
+# or CLI start, another daily run) and skips those: both runs would write the same docs, and a
+# second daily run's child would have this run's child id.
+SKIP_OPEN_RUN_PATCH = "core-21-daily-skips-open-run"
 
 
 def _invalid_request(field: str, error: ValueError) -> ApplicationError:
@@ -157,6 +161,28 @@ class InvestigateReposWorkflow:
         # This line should never be reached due to continue_as_new
         return result
     
+    async def _open_runs(self, repo_names: list) -> dict:
+        """{repo_name: workflow id} of the given repos that have an open single run; {} if unknown.
+
+        Runs recorded before this check (no SKIP_OPEN_RUN_PATCH marker) do not ask. A failed
+        check starts the chunk as before it.
+        """
+        if not workflow.patched(SKIP_OPEN_RUN_PATCH):
+            return {}
+        try:
+            found = await workflow.execute_activity(
+                list_open_single_runs,
+                args=[repo_names],
+                start_to_close_timeout=timedelta(seconds=30),
+                schedule_to_close_timeout=timedelta(seconds=60),  # a busy queue does not hold the cycle
+                retry_policy=RetryPolicy(maximum_attempts=1),
+            )
+        except ActivityError as e:
+            logger.warning(f"Open-run check failed ({type(e.cause).__name__}); this chunk's repos start as before")
+            return {}
+        runs = found.get("runs") if isinstance(found, dict) else None
+        return runs if isinstance(runs, dict) else {}
+
     async def _run_investigation(self, force: bool = False, config_overrides: ConfigOverrides = None) -> InvestigateReposResult:
         """Execute a single investigation cycle.
         
@@ -278,6 +304,8 @@ class InvestigateReposWorkflow:
             # Start all workflows in this chunk
             chunk_handles = []
             chunk_info_map = {}
+            # The request model strips the name: the stripped name is the docs key and the input's repo_name.
+            open_runs = await self._open_runs([name.strip() for name, _ in chunk if isinstance(name, str)])
             
             for repo_name, repo_info in chunk:
                 repo_url = repo_info.get("url")
@@ -312,18 +340,46 @@ class InvestigateReposWorkflow:
                     failed_count += 1
                     continue
                 
+                child_id = f"investigate-single-repo-{repo_name}"
+
+                def skip_open(other: str) -> None:
+                    other = without_userinfo(other, 300)
+                    logger.info(f"Chunk {chunk_num}: ⊘ Skipped {repo_name}: a run of this repo is already open "
+                                f"({other}); the next cycle runs it")
+                    all_results.append(InvestigateSingleRepoResult(
+                        status="skipped",
+                        repo_name=repo_name,
+                        repo_url=request.repo_url,
+                        repo_type=request.repo_type,
+                        latest_commit="unknown",
+                        reason=f"A run of this repo is already open: {other}",
+                        message=f"Skipped {repo_name}: a run of this repo is already open ({other})"
+                    ))
+
+                if request.repo_name in open_runs:
+                    skip_open(str(open_runs[request.repo_name]))
+                    continue
+
                 # Start the child workflow (non-blocking)
                 child_attempts = 1 if workflow.patched(CHILD_ONE_ATTEMPT_PATCH) else 3
-                handle = await workflow.start_child_workflow(
-                    InvestigateSingleRepoWorkflow.run,
-                    args=[request],
-                    id=f"investigate-single-repo-{repo_name}",
-                    task_queue="investigate-task-queue",
-                    retry_policy=RetryPolicy(maximum_attempts=child_attempts),
-                    execution_timeout=timedelta(hours=20),
-                    run_timeout=timedelta(hours=1),
-                    task_timeout=timedelta(minutes=10),
-                )
+                try:
+                    handle = await workflow.start_child_workflow(
+                        InvestigateSingleRepoWorkflow.run,
+                        args=[request],
+                        id=child_id,
+                        task_queue="investigate-task-queue",
+                        retry_policy=RetryPolicy(maximum_attempts=child_attempts),
+                        execution_timeout=timedelta(hours=20),
+                        run_timeout=timedelta(hours=1),
+                        task_timeout=timedelta(minutes=10),
+                    )
+                except WorkflowAlreadyStartedError:
+                    # A run with this child id is open (another daily run's child) and the check
+                    # missed it (list lag, check failed). Before the patch this ended the daily.
+                    if not workflow.patched(SKIP_OPEN_RUN_PATCH):
+                        raise
+                    skip_open(child_id)
+                    continue
                 
                 chunk_handles.append(handle)
                 chunk_info_map[handle] = {

@@ -15,9 +15,18 @@ from decimal import Decimal
 
 import boto3
 from boto3.dynamodb.conditions import Key, Attr
+from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
 logger = logging.getLogger(__name__)
+
+# Client-side bounds for every table and SSM call. botocore's defaults are 60 s to connect and
+# 60 s per read with up to 10 tries for DynamoDB (legacy mode), so a hung call held the daily
+# repo read's thread for minutes. Here: a page that answers within 15 s is read (the daily
+# read's budget is 20 s), and a fully hung call ends after 2 tries, about 31 s, well under the
+# 2 min start-to-close of the short single-run steps. 2 tries = 1 retry of a throttled or
+# failed call; the activity's own Temporal retries come on top.
+BOTO_CONFIG = BotoConfig(connect_timeout=5, read_timeout=15, retries={"total_max_attempts": 2, "mode": "standard"})
 
 
 class DynamoDBClient:
@@ -50,7 +59,7 @@ class DynamoDBClient:
         # Initialize boto3 DynamoDB resource
         # Support local DynamoDB for development
         endpoint_url = os.environ.get('DYNAMODB_ENDPOINT')
-        kwargs = {'region_name': os.environ.get('AWS_DEFAULT_REGION', 'us-east-1')}
+        kwargs = {'region_name': os.environ.get('AWS_DEFAULT_REGION', 'us-east-1'), 'config': BOTO_CONFIG}
         if endpoint_url:
             kwargs['endpoint_url'] = endpoint_url
             logger.info(f"Using DynamoDB endpoint: {endpoint_url}")
@@ -75,7 +84,8 @@ class DynamoDBClient:
                 os.environ.get('DYNAMODB_TABLE_NAME')  # Also check env var as backup
             ]
             
-            ssm_client = boto3.client('ssm', region_name=os.environ.get('AWS_DEFAULT_REGION', 'us-east-1'))
+            ssm_client = boto3.client('ssm', region_name=os.environ.get('AWS_DEFAULT_REGION', 'us-east-1'),
+                                      config=BOTO_CONFIG)
             
             for path in ssm_paths:
                 if not path:  # Skip None values
