@@ -42,7 +42,7 @@ Generated findings need human review.
   <a href="#contributing">Contributing</a>
 </p>
 
-> **📦 Previously `loki-bedlam/repo-swarm`. Moved to the [RepoSwarm organization](https://github.com/reposwarm). Old URLs redirect automatically.**
+> **📦 Previously `loki-bedlam/repo-swarm`. Moved to the [RepoSwarm organization](https://github.com/reposwarm). The old URL now leads to the archived copy, [`reposwarm/reposwarm-old`](https://github.com/reposwarm/reposwarm-old), not to this repo.**
 
 ---
 
@@ -83,8 +83,9 @@ On Bedrock a plain model ID, or a `us.` profile ID, becomes the same model's inf
 | region | profile used |
 |---|---|
 | US regions, GovCloud, China, ISO, EUSC (`eusc-*`), no region | `us.` (unchanged) |
-| EU regions | `eu.` (Fable 5.2: `global.`) |
-| `ap-southeast-2` | `au.` (Fable 5.2: `global.`) |
+| EU regions | `eu.` (models with no `eu.` profile, today the Fable models: `global.`) |
+| `ap-southeast-2` | `au.` (models with no `au.` profile, today the Fable models and Opus 4.5: `global.`) |
+| `ap-south-1` | `in.` where it exists, else `global.` |
 | `ap-northeast-1`, `ap-northeast-3` | `jp.` where it exists, else `global.` |
 | `ca-central-1` | `us.` (unchanged: those profiles exist there) |
 | other commercial regions | `global.` |
@@ -133,7 +134,7 @@ Check out [RepoSwarm's self-analysis](https://github.com/royosherove/repo-swarm-
   <img src="assets/architecture.png" alt="RepoSwarm Architecture" width="100%">
 </p>
 
-**Pipeline:** Cache check → Clone → Type detection → Structure analysis → Prompt selection → AI analysis → Store results → Cleanup
+**Pipeline:** Health check → Clone → Load prompts (for the repo's given type, else `generic`) → Cache check (stops here when nothing changed) → Structure analysis → Dependencies → AI analysis (one call per prompt) → Write the arch file → Push to the arch hub → Save metadata → Cleanup
 
 ---
 
@@ -189,6 +190,8 @@ reposwarm config provider setup        # Interactive (Anthropic, Bedrock, LiteLL
 reposwarm config git setup             # Interactive (GitHub, GitLab, CodeCommit, Azure, Bitbucket)
 ```
 
+Self-hosted GitLab or Bitbucket: also set `GITLAB_HOST` or `BITBUCKET_HOST` on the worker to the server's host name (for example `gitlab.example.com`). The worker sends the token only to `gitlab.com` / `bitbucket.org` and to that exact host, over `https`.
+
 ### Adding Repositories
 
 ```bash
@@ -197,7 +200,7 @@ reposwarm repos add my-frontend --url https://github.com/org/my-frontend
 reposwarm repos discover               # Auto-discover from your configured git provider (GitHub, GitLab, CodeCommit, Azure DevOps, Bitbucket)
 ```
 
-The daily run with no repo list (the API's `POST /investigate/daily`, which starts the worker's `InvestigateReposWorkflow`) runs the repos registered this way: the worker reads them from the DynamoDB table the API writes. It does not read `prompts/repos.json`, which in the image is a sample list. A repo runs when its URL starts with `http://` or `https://` (lower case, as the run request requires), its name has no control or invisible format characters (zero-width, bidi override, BOM), no line breaks, no space other than a plain one and no `@`, its `enabled` is not `false`, `"false"`, `0`, null or `""`, and it makes a valid run request; other repos are left out and logged by name. If the table cannot be read within 20 s, that cycle runs no repo and the worker logs why.
+The daily run with no repo list (the API's `POST /investigate/daily`, which starts the worker's `InvestigateReposWorkflow`) runs the repos registered this way: the worker reads them from the DynamoDB table the API writes. It does not read `prompts/repos.json`, which in the image is a sample list. A repo runs when its URL starts with `http://` or `https://` (lower case, as the run request requires), its name has no control or invisible format characters (zero-width, bidi override, BOM), no line breaks, no space other than a plain one and no `@`, its `enabled` is not `false`, `"false"`, `0`, null or `""`, and it makes a valid run request; other repos are left out and logged by name. If the table cannot be read within 20 s, that cycle runs no repo and the worker logs why. A repo that already has an open run (one started from the CLI or the API, or by another daily run) is skipped for that cycle with one log line; the next cycle runs it.
 
 For local development without the API, edit `prompts/repos.json` directly. With `PROMPT_CONTEXT_STORAGE=file` (the `env*.example` files set it) and no `REPOS_SOURCE`, the daily run reads that file, refreshes it from your git provider as before, and makes no AWS call; `REPOS_SOURCE=file` or `table` picks the list explicitly:
 
@@ -212,6 +215,13 @@ For local development without the API, edit `prompts/repos.json` directly. With 
   }
 }
 ```
+
+### Worker Settings
+
+- `WORKER_SHUTDOWN_GRACE_SECONDS` (default `30`, kept within 0 to 50): on SIGTERM or SIGINT (`docker stop`, a rolling deploy) the worker stops taking new work and gives the steps in flight this many seconds to finish. Steps still running after that are cancelled, and Temporal retries them on another worker.
+- `TEMPORAL_IDENTITY`: the name the worker shows under in Temporal. Unset or empty, each worker process gets its own: `investigate-worker-<hostname>-<pid>-<6 random hex>`.
+
+The image runs the worker under `tini`, so the stop signal reaches it and leftover git processes are cleaned up.
 
 ### What the Model Reads (file contents)
 
