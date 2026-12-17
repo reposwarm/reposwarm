@@ -180,7 +180,10 @@ _DROP_CONTROL = {ord(c): None for c in _CONTROL_CHARS}
 _INTRODUCERS = "\x07\x1b\x9b\udc9b"
 _DROP_CONTROL_BUT_INTRODUCERS = {k: v for k, v in _DROP_CONTROL.items() if chr(k) not in _INTRODUCERS}
 _DROP_INTRODUCERS = {ord(c): None for c in _INTRODUCERS}
-_ANSI_OR_INTRODUCER = re.compile(_ANSI.pattern + "|[" + _INTRODUCERS + "]")
+# For matching only: a two-byte form `ESC x` drops just the ESC when x could be a char of a secret
+# (a letter, digit or one of `+/=_%-`), so it never eats one; the shown text keeps x anyway.
+_ANSI_OR_INTRODUCER = re.compile(_ANSI.pattern.replace("|[0-~])?", "|(?![0-9A-Za-z+/=_%-])[0-~])?")
+                                 + "|[" + _INTRODUCERS + "]")
 _INTRODUCER = re.compile("[" + _INTRODUCERS + "]")
 # Between two characters of a secret, a line break (and git's `remote:` prefix of the next line,
 # with up to _GAP_SPACES spaces or tabs: git pads server lines) is skipped, so a token split
@@ -379,6 +382,10 @@ def _safe_stderr(err, env: dict, cmd=None):
         found = sorted((_back(a, r, src, len(t)), _back(b - 1, r, src, len(t)) + 1)
                        for x, r, src in texts for a, b in spans(x))
         out, at = [], start
+        for a, b in found:  # a match across start: nothing of it is kept
+            if a < start < b:
+                at = max(at, b)
+        mask.begin = at
         for a, b in found:
             if b <= at:
                 continue
@@ -394,7 +401,8 @@ def _safe_stderr(err, env: dict, cmd=None):
     if len(shown) > GIT_STDERR_KEEP_CHARS:
         at_line_start = shown[-GIT_STDERR_KEEP_CHARS - 1] == "\n"
     else:
-        at_line_start = not cut or (start > 0 and t0[start - 1] == "\n")
+        begin = mask.begin  # where the kept text really begins (after a match across start)
+        at_line_start = not cut or (begin > 0 and t0[begin - 1] == "\n")
     if not trimmed:
         text = without_userinfo(tail)[-GIT_STDERR_KEEP_CHARS:]  # masking can widen the text
     else:

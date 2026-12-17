@@ -842,6 +842,24 @@ def test_a_token_across_the_raw_window_start_never_shows_when_the_window_is_at_i
     assert HT[14:20] not in out and HT[24:30] not in out, out[:200]  # nothing kept here (stated limit)
 
 
+def test_a_token_split_by_an_esc_letter_and_a_csi_is_masked():
+    for esc in ("\x1bF",):  # the F is the token's own (an 8-bit CSI + letter is a real CSI: under Not covered)
+        out = gp._safe_stderr("fatal: x " + HT[:4] + esc + HT[5:12] + "\x1b[0m" + HT[12:] + "\n", {"GITHUB_TOKEN": HT})
+        assert "0123456789" not in out and "FAKEfake" not in out, out
+
+
+def test_a_match_across_start_never_lets_a_server_line_start_a_line():
+    env = {"GITHUB_TOKEN": HT}
+    _, reach = gp._secret_patterns(env, None)
+    size = reach + gp._ANSI_MAX_LEN + 8 + gp.GIT_STDERR_KEEP_CHARS + 64
+    start = reach + 4
+    seg = "remote: " + HT[:8] + "\n" + "remote: " + HT[8:]
+    win = "y" * (start - 17 - 1) + "\n" + seg + f"fatal: not our ref {GC}\n" + ("remote: " + HT + "\n") * 16
+    win += "remote: " + "z" * max(0, size - len(win) - 9) + "\n"
+    out = gp._safe_stderr("remote: big\n" * 1000 + win, env)
+    assert not ia._commit_gone(subprocess.CompletedProcess([], 128, "", out), GC), out[:150]
+
+
 def test_a_wide_gapped_form_across_the_window_start_never_shows():
     """A %-encoded token with a 64-space `remote:` gap inside every escape: one match is longer than the
     kept text, so the window and the drop must cover reach, not only the ANSI bound."""
