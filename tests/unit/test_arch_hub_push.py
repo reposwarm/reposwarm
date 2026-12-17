@@ -103,14 +103,11 @@ class TestSaveToArchHubBranchDetection:
              patch(f"{PATCH_CONFIG}.ARCH_HUB_REPO_NAME", "arch-hub"), \
              patch(f"{PATCH_CONFIG}.ARCH_HUB_FILES_DIR", ""), \
              patch("investigator.core.git_manager.GitRepositoryManager", return_value=mock_git_manager), \
-             patch("subprocess.run") as mock_subproc:
+             patch("activities.investigate_activities._run_git") as mock_subproc:
 
-            # subprocess.run for git add and git commit
-            mock_subproc.return_value = MagicMock(
-                returncode=0,
-                stdout="[master abc1234] Update test-repo.arch.md",
-                stderr="",
-            )
+            # _run_git for git add and git commit
+            mock_subproc.return_value = subprocess.CompletedProcess(
+                [], 0, "[master abc1234] Update test-repo.arch.md", "")
 
             arch_files = [{"repo_name": "test-repo", "arch_file_content": "# Architecture\nContent"}]
             result = await save_to_arch_hub(arch_files)
@@ -138,9 +135,9 @@ class TestSaveToArchHubBranchDetection:
              patch(f"{PATCH_CONFIG}.ARCH_HUB_REPO_NAME", "arch-hub"), \
              patch(f"{PATCH_CONFIG}.ARCH_HUB_FILES_DIR", ""), \
              patch("investigator.core.git_manager.GitRepositoryManager", return_value=mock_git_manager), \
-             patch("subprocess.run") as mock_subproc:
+             patch("activities.investigate_activities._run_git") as mock_subproc:
 
-            mock_subproc.return_value = MagicMock(returncode=0, stdout="", stderr="")
+            mock_subproc.return_value = subprocess.CompletedProcess([], 0, "", "")
 
             arch_files = [{"repo_name": "test-repo", "arch_file_content": "# Architecture\nContent"}]
             result = await save_to_arch_hub(arch_files)

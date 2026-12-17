@@ -649,24 +649,24 @@ class GitRepositoryManager:
         Returns:
             True if configuration was successful, False otherwise
         """
+        # _run_git in this manager's groups (bounded, killed on a cancel, stderr masked); the log line
+        # says git's reason (clone_failure), not CalledProcessError's text (the command line).
         try:
-            subprocess.run(
-                ["git", "config", "user.name", user_name],
-                cwd=repo_dir,
-                check=True
-            )
-            subprocess.run(
-                ["git", "config", "user.email", user_email],
-                cwd=repo_dir,
-                check=True
-            )
-            
-            self.logger.info(f"Git configured with user: {user_name} <{user_email}>")
-            return True
-            
-        except Exception as e:
-            self.logger.error(f"Failed to configure git user: {str(e)}")
+            for key, value in (("user.name", user_name), ("user.email", user_email)):
+                result = _run_git(["git", "-C", repo_dir, "config", key, value], 60, self.git_groups, text=True)
+                if result.returncode != 0:
+                    reason = self.clone_failure(result.stderr, "", result.returncode, repo_dir)
+                    self.logger.error(f"Failed to configure git user: git config {key} failed: {reason}")
+                    return False
+        except subprocess.TimeoutExpired as e:
+            self.logger.error(f"Failed to configure git user: git config timed out after {e.timeout:.0f} s")
             return False
+        except Exception as e:
+            self.logger.error(f"Failed to configure git user: {without_userinfo(e)}")
+            return False
+
+        self.logger.info(f"Git configured with user: {user_name} <{user_email}>")
+        return True
     
     def check_repository_permissions(self, repo_url: str) -> dict:
         """
