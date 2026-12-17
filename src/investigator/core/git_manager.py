@@ -404,9 +404,11 @@ class GitRepositoryManager:
                 except Exception as shallow_error:
                     shallow_msg = self._sanitize_error_message(str(shallow_error))
                     self.logger.error(f"Shallow clone also failed: {shallow_msg}")
-                    raise Exception(f"Failed to clone repository even with shallow clone: {shallow_msg}")
+                    raise Exception(f"Failed to clone repository even with shallow clone: {shallow_msg}") from None
 
-            raise Exception(f"Failed to clone repository: {reason}")
+            # from None: the chained CalledProcessError is the command line with the clone dir, and
+            # a logged traceback (the SDK logs failed activities with exc_info) would print it.
+            raise Exception(f"Failed to clone repository: {reason}") from None
         except subprocess.TimeoutExpired as e:
             # Not str(e): it quotes the command, whose URL may hold a password.
             raise Exception(f"Git clone timed out after {e.timeout:.0f} s") from None
@@ -453,7 +455,7 @@ class GitRepositoryManager:
                 self.logger.error("Even shallow clone was killed - severe resource constraints")
                 return self._minimal_clone_fallback(repo_location, target_dir)
             
-            raise Exception(f"Shallow clone failed: {self.clone_failure(e.stderr, repo_location, e.returncode, target_dir)}")
+            raise Exception(f"Shallow clone failed: {self.clone_failure(e.stderr, repo_location, e.returncode, target_dir)}") from None
         except subprocess.TimeoutExpired:
             raise Exception("Shallow clone timed out") from None
     
@@ -503,7 +505,7 @@ class GitRepositoryManager:
             
         except subprocess.CalledProcessError as e:
             # Not str(e): it is the command line with the clone dir, and drops git's reason.
-            raise Exception(f"Minimal clone failed: {self.clone_failure(e.stderr, repo_location, e.returncode, target_dir)}")
+            raise Exception(f"Minimal clone failed: {self.clone_failure(e.stderr, repo_location, e.returncode, target_dir)}") from None
         except subprocess.TimeoutExpired:
             raise Exception("Minimal clone timed out") from None
     

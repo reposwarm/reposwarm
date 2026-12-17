@@ -904,6 +904,15 @@ async def _git_job(groups: "_GitGroups", detail: str, fn, *args):
         raise
 
 
+def _hub_local_git(git_manager, repo_url: str, repo_dir: str, args: list) -> None:
+    """A local git command in the hub clone. On a failure, git's reason (the dir as <clone dir>):
+    not CalledProcessError, whose text is the command line and which a logged traceback would print."""
+    result = subprocess.run(["git", *args], cwd=repo_dir, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise Exception(f"git {args[0]} failed: "
+                        f"{git_manager.clone_failure(result.stderr, repo_url, result.returncode, repo_dir)}")
+
+
 @activity.defn
 async def save_to_arch_hub(arch_files: list) -> dict:
     """
@@ -1053,11 +1062,7 @@ async def save_to_arch_hub(arch_files: list) -> dict:
                 pass
             
             # Add all files
-            subprocess.run(
-                ["git", "add", "."],
-                cwd=repo_dir,
-                check=True
-            )
+            _hub_local_git(git_manager, repo_url, repo_dir, ["add", "."])
             
             # Create commit message with document names in title
             # Extract just the filenames for a cleaner commit message
@@ -1091,7 +1096,9 @@ async def save_to_arch_hub(arch_files: list) -> dict:
             )
             
             if commit_result.returncode != 0 and "nothing to commit" not in commit_result.stdout:
-                raise Exception(f"Failed to commit changes: {commit_result.stderr}")
+                # git's reason with the hub clone's dir as <clone dir>, as every clone error
+                raise Exception("Failed to commit changes: "
+                                f"{git_manager.clone_failure(commit_result.stderr, repo_url, commit_result.returncode, repo_dir)}")
             
             # Send heartbeat before pushing
             try:
@@ -1102,7 +1109,7 @@ async def save_to_arch_hub(arch_files: list) -> dict:
             # Detect the current branch (not always "main")
             current_branch = git_manager.get_current_branch(repo_dir)
             if current_branch == "HEAD":  # detached or empty repo
-                subprocess.run(["git", "checkout", "-b", "main"], cwd=repo_dir, check=True)
+                _hub_local_git(git_manager, repo_url, repo_dir, ["checkout", "-b", "main"])
                 current_branch = "main"
             activity.logger.info(f"Pushing to branch: {current_branch}")
 
