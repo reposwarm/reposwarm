@@ -189,6 +189,8 @@ reposwarm config provider setup        # Interactive (Anthropic, Bedrock, LiteLL
 reposwarm config git setup             # Interactive (GitHub, GitLab, CodeCommit, Azure, Bitbucket)
 ```
 
+Self-hosted GitLab or Bitbucket: also set `GITLAB_HOST` or `BITBUCKET_HOST` on the worker to the server's host name (for example `gitlab.example.com`). The worker sends the token only to `gitlab.com` / `bitbucket.org` and to that exact host, over `https`.
+
 ### Adding Repositories
 
 ```bash
