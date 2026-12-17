@@ -1628,19 +1628,25 @@ def _new_clone_dir(repo_url: str) -> str:
     return os.path.join(_clone_root(), f"{Utils.extract_repo_name(without_userinfo(repo_url))}_{str(uuid.uuid4())[:8]}")
 
 
+def _git_env_for(repo_url: str) -> dict:
+    """The environment for a git command that talks to repo_url: os.environ plus the credential the
+    git manager's one rule (_get_credentials_for_url, by the URL's exact https host) gives it, if
+    any, through its credential helper (never in the URL or argv)."""
+    import logging
+    from investigator.core.git_manager import GitRepositoryManager
+    return {**os.environ, **GitRepositoryManager(logging.getLogger(__name__))._git_auth_env(repo_url)}
+
+
 def _checkout_commit(repo_url: str, repo_path: str, commit: str, groups: Optional["_GitGroups"] = None) -> None:
     """Detach the clone at commit; fetch it first if the clone lacks it. Fails the clone if it is gone."""
-    import logging
     import re
-    from investigator.core.git_manager import GitRepositoryManager
     if not re.fullmatch(r"[0-9a-f]{7,64}", commit):
         raise _non_retryable(f"Not a commit id: {commit!r}")
     checkout = ["git", "-C", repo_path, "checkout", "-q", "--detach", commit]
     if _run_git(checkout, GIT_LOCAL_TIMEOUT_SECONDS, groups).returncode == 0:
         return
-    env = {**os.environ, **(GitRepositoryManager(logging.getLogger(__name__))._git_auth_env(repo_url) or {})}
     _run_git(["git", "-C", repo_path, "fetch", "-q", "--depth", "1", "origin", commit], GIT_FETCH_TIMEOUT_SECONDS,
-             groups, env=env)
+             groups, env=_git_env_for(repo_url))
     if _run_git(checkout, GIT_LOCAL_TIMEOUT_SECONDS, groups).returncode != 0:
         from temporalio.exceptions import ApplicationError
         raise ApplicationError(f"Commit {commit} of {repo_name_for_log(repo_url)} is no longer in the repository; "
@@ -1750,63 +1756,44 @@ def _shallow_clone_repository(repo_url: str, target_dir: str, depth: int = 1, lo
                               groups: Optional["_GitGroups"] = None) -> str:
     """
     Perform a shallow clone with specified depth to reduce memory usage.
-    
+
+    The credential, if any, comes from _git_env_for (the git manager's one host rule), through the
+    child's environment: the URL and argv carry none.
+
     Args:
         repo_url: Repository URL to clone
         target_dir: Target directory for the clone
         depth: Clone depth (default 1 for minimal history)
         logger: Logger instance
-        
+
     Returns:
         Path to the cloned repository
     """
-    import subprocess
-    import os
-    
     # Ensure target directory doesn't exist
     os.makedirs(os.path.dirname(target_dir), exist_ok=True)
-    
-    # Add authentication to URL if needed
-    auth_url = repo_url
-    github_token = os.getenv('GITHUB_TOKEN')
-    if github_token and 'github.com' in repo_url:
-        # Insert token into URL for authentication
-        if repo_url.startswith('https://'):
-            auth_url = repo_url.replace('https://', f'https://{github_token}@')
-    
-    # Build git clone command with shallow options
+
     cmd = [
         'git', 'clone',
         '--depth', str(depth),
         '--single-branch',  # Only clone the default branch
         '--no-tags',  # Don't fetch tags
-        auth_url,
+        '--', repo_url,
         target_dir
     ]
-    
+
     if logger:
         logger.info(f"Running shallow clone: depth={depth}")
-    
-    # Mask the token in command for logging
-    log_cmd = ' '.join(cmd)
-    if github_token and github_token in log_cmd:
-        log_cmd = log_cmd.replace(github_token, '***HIDDEN***')
-    log_cmd = without_userinfo(log_cmd)
-    if logger:
-        logger.debug(f"Clone command: {log_cmd}")
-    
+        logger.debug(f"Clone command: {without_userinfo(' '.join(cmd))}")
+
     try:
-        result = _run_git(cmd, 600, groups, text=True)  # killable, within the clone job's deadline
+        # killable, within the clone job's deadline; stderr comes back masked and capped (_safe_stderr)
+        result = _run_git(cmd, 600, groups, env=_git_env_for(repo_url), text=True)
     except subprocess.TimeoutExpired:
-        raise Exception("Shallow clone timed out") from None  # str(e) would quote the token URL
-    
+        raise Exception("Shallow clone timed out") from None  # str(e) would quote the URL
+
     if result.returncode != 0:
-        # Sanitize error message to avoid exposing tokens
-        error_msg = result.stderr
-        if github_token and github_token in error_msg:
-            error_msg = error_msg.replace(github_token, '***HIDDEN***')
-        raise Exception(f"Shallow clone failed: {without_userinfo(error_msg)}")
-    
+        raise Exception(f"Shallow clone failed: {without_userinfo(result.stderr)}")
+
     return target_dir
 
 
@@ -1814,60 +1801,50 @@ def _minimal_clone_repository(repo_url: str, target_dir: str, logger=None,
                               groups: Optional["_GitGroups"] = None) -> str:
     """
     Perform a minimal clone with aggressive optimization for low memory environments.
-    
+
+    The credential, if any, comes from _git_env_for (the git manager's one host rule), through the
+    child's environment of the fetch and the checkout (blob:none fetches blobs then): the remote
+    URL in .git/config and argv carry none.
+
     Args:
         repo_url: Repository URL to clone
         target_dir: Target directory for the clone
         logger: Logger instance
-        
+
     Returns:
         Path to the cloned repository
     """
-    import subprocess
-    import os
-    
     # Ensure target directory doesn't exist
     os.makedirs(os.path.dirname(target_dir), exist_ok=True)
-    
-    # Add authentication to URL if needed
-    auth_url = repo_url
-    github_token = os.getenv('GITHUB_TOKEN')
-    if github_token and 'github.com' in repo_url:
-        if repo_url.startswith('https://'):
-            auth_url = repo_url.replace('https://', f'https://{github_token}@')
-    
+
     # Initialize empty repository first
     os.makedirs(target_dir, exist_ok=True)
-    
+
     if logger:
         logger.info("Performing minimal clone with aggressive optimizations")
-    
-    git_c = ['git', '-C', target_dir]
 
-    def run(args, timeout=60):  # killable, within the clone job's deadline; check=True as before
-        result = _run_git(git_c + args, timeout, groups, text=True)
+    git_c = ['git', '-C', target_dir]
+    auth_env = _git_env_for(repo_url)
+
+    def run(args, timeout=60, env=None):  # killable, within the clone job's deadline; check=True as before
+        result = _run_git(git_c + args, timeout, groups, env=env, text=True)
         if result.returncode != 0:
             raise subprocess.CalledProcessError(result.returncode, git_c[:1] + args[:1], result.stdout, result.stderr)
         return result
 
     # Initialize repository
     run(['init'])
-    
-    # Add remote (don't log the URL with token)
+
     if logger:
-        # Log sanitized URL without token
-        safe_url = repo_url
-        if github_token and github_token in auth_url:
-            safe_url = auth_url.replace(github_token, '***HIDDEN***')
-        logger.debug(f"Adding remote origin: {without_userinfo(safe_url)}")
-    run(['remote', 'add', 'origin', auth_url])
-    
+        logger.debug(f"Adding remote origin: {without_userinfo(repo_url)}")
+    run(['remote', 'add', '--', 'origin', repo_url])
+
     # Configure to minimize memory usage
     run(['config', 'core.compression', '0'])
     run(['config', 'http.postBuffer', '524288000'])
     run(['config', 'pack.windowMemory', '10m'])
     run(['config', 'pack.packSizeLimit', '100m'])
-    
+
     # Fetch with minimal data
     fetch_cmd = [
         'git', 'fetch',
@@ -1876,22 +1853,18 @@ def _minimal_clone_repository(repo_url: str, target_dir: str, logger=None,
         '--filter=blob:none',  # Lazy fetch blobs
         'origin', 'HEAD'
     ]
-    
+
     try:
-        result = _run_git(git_c + fetch_cmd[1:], 600, groups, text=True)
+        result = _run_git(git_c + fetch_cmd[1:], 600, groups, env=auth_env, text=True)
     except subprocess.TimeoutExpired:
         raise Exception("Minimal fetch timed out") from None
-    
+
     if result.returncode != 0:
-        # Sanitize error message to avoid exposing tokens
-        error_msg = result.stderr
-        if github_token and github_token in error_msg:
-            error_msg = error_msg.replace(github_token, '***HIDDEN***')
-        raise Exception(f"Minimal fetch failed: {without_userinfo(error_msg)}")
-    
+        raise Exception(f"Minimal fetch failed: {without_userinfo(result.stderr)}")
+
     # Checkout the fetched branch
-    run(['checkout', 'FETCH_HEAD'], 600)
-    
+    run(['checkout', 'FETCH_HEAD'], 600, auth_env)
+
     return target_dir
 
 

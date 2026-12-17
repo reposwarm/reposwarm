@@ -65,6 +65,13 @@ def manager():
     'https://github.com%2eattacker.example/a/b.git',
     'https:///github.com/a/b.git',
     '',
+    # A control character anywhere: urlparse drops a tab or newline that git keeps.
+    'https://git\thub.com/a/b.git',
+    'https://github.com\n/a/b.git',
+    'https://github.com/a/b.git\n',
+    'https://github.com\r/a/b.git',
+    'https://github.com/a/b\x7f.git',
+    'https://github.com/a/b\x00.git',
 ])
 def test_no_credential_for_other_hosts(manager, url):
     assert manager._get_credentials_for_url(url) is None
