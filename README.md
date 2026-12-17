@@ -42,7 +42,7 @@ Generated findings need human review.
   <a href="#contributing">Contributing</a>
 </p>
 
-> **📦 Previously `loki-bedlam/repo-swarm`. Moved to the [RepoSwarm organization](https://github.com/reposwarm). Old URLs redirect automatically.**
+> **📦 Previously `loki-bedlam/repo-swarm`. Moved to the [RepoSwarm organization](https://github.com/reposwarm). The old URL now leads to the archived copy, [`reposwarm/reposwarm-old`](https://github.com/reposwarm/reposwarm-old), not to this repo.**
 
 ---
 
