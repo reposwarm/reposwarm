@@ -3,7 +3,6 @@ client-side timeouts (CORE-21). Fake secrets only."""
 
 import logging
 import os
-import socket
 import sys
 import threading
 import time
@@ -93,11 +92,11 @@ def aws_env(monkeypatch):
     monkeypatch.delenv("AWS_PROFILE", raising=False)
 
 
-def test_the_table_client_has_timeouts_well_under_the_daily_reads_bound(aws_env):
+def test_the_table_client_has_bounded_timeouts_and_tries(aws_env):
     config = dynamodb_client.DynamoDBClient(table_name="t").dynamodb.meta.client.meta.config
 
-    assert (config.connect_timeout, config.read_timeout) == (5, 10)
-    assert config.connect_timeout + config.read_timeout < ia.REPOS_READ_BUDGET_SECONDS
+    assert (config.connect_timeout, config.read_timeout) == (5, 15)
+    assert config.retries == {"total_max_attempts": 2, "mode": "standard"}
 
 
 def test_the_ssm_lookup_of_the_table_name_has_the_same_timeouts(aws_env, monkeypatch):
@@ -120,41 +119,71 @@ def test_the_ssm_lookup_of_the_table_name_has_the_same_timeouts(aws_env, monkeyp
 
 
 @pytest.fixture
-def silent_endpoint():
-    """A TCP server that takes connections and never answers (a hung DynamoDB endpoint)."""
-    server = socket.socket()
-    server.bind(("127.0.0.1", 0))
-    server.listen(16)
-    held, stop = [], threading.Event()
+def fake_dynamodb(monkeypatch):
+    """A local DynamoDB endpoint for Scan: answers after `delay` s, or never (`hang`)."""
+    import json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    state = {"delay": 0.0, "hang": False, "calls": 0}
+    stop = threading.Event()
 
-    def accept():
-        server.settimeout(0.2)
-        while not stop.is_set():
-            try:
-                held.append(server.accept()[0])
-            except OSError:
-                pass
-    t = threading.Thread(target=accept, daemon=True)
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            state["calls"] += 1
+            if state["hang"] or stop.wait(state["delay"]):
+                stop.wait(300)
+                return
+            body = json.dumps({"Count": 1, "ScannedCount": 1, "Items": [
+                {"repository_name": {"S": "mine"}, "analysis_timestamp": {"N": "0"},
+                 "url": {"S": "https://github.com/o/mine"}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-amz-json-1.0")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
-    yield f"http://127.0.0.1:{server.getsockname()[1]}"
+    monkeypatch.setenv("DYNAMODB_ENDPOINT", f"http://127.0.0.1:{server.server_address[1]}")
+    yield state
     stop.set()
-    t.join()
-    for c in held:
-        c.close()
-    server.close()
+    server.shutdown()
+    server.server_close()
 
 
-def test_a_hung_endpoint_ends_the_scan_by_the_read_timeout(aws_env, monkeypatch, silent_endpoint):
-    """The thread of an overrun read ends by the client's own timeout, not botocore's 60 s default."""
-    monkeypatch.setenv("DYNAMODB_ENDPOINT", silent_endpoint)
-    monkeypatch.setattr(dynamodb_client, "BOTO_CONFIG",
-                        dynamodb_client.BOTO_CONFIG.merge(dynamodb_client.BotoConfig(
-                            read_timeout=0.5, retries={"max_attempts": 1, "mode": "standard"})))
+async def test_a_page_that_answers_in_12_s_is_read(aws_env, fake_dynamodb, monkeypatch):
+    """On main a 10-20 s page was read; a 10 s read timeout lost the cycle (no repos)."""
+    monkeypatch.delenv("REPOS_SOURCE", raising=False)
+    monkeypatch.setenv("PROMPT_CONTEXT_STORAGE", "dynamodb")
+    client = dynamodb_client.DynamoDBClient(table_name="t")
+    monkeypatch.setattr(dynamodb_client, "get_dynamodb_client", lambda: client)
+    fake_dynamodb["delay"] = 12
+
+    started = time.monotonic()
+    data = await ia.read_repos_config()
+    took = time.monotonic() - started
+
+    assert data == {"repositories": {"mine": {"url": "https://github.com/o/mine"}}}
+    assert 12 <= took < ia.REPOS_READ_BUDGET_SECONDS
+    print(f"12 s page read in {took:.1f} s")
+
+
+def test_a_hung_endpoint_frees_the_thread_in_about_30_s(aws_env, fake_dynamodb):
+    """2 tries of 15 s: well under the 2 min start-to-close of the short single-run steps."""
+    fake_dynamodb["hang"] = True
     client = dynamodb_client.DynamoDBClient(table_name="t")
 
     started = time.monotonic()
     with pytest.raises(Exception) as e:
         client.list_registered_repos()
+    took = time.monotonic() - started
 
     assert "timeout" in type(e.value).__name__.lower() or "timed out" in str(e.value).lower()
-    assert time.monotonic() - started < 5
+    assert fake_dynamodb["calls"] == 2
+    assert 29 < took < 45
+    print(f"hung endpoint: thread free after {took:.1f} s, {fake_dynamodb['calls']} calls")

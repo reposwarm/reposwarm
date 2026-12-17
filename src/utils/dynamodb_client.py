@@ -21,11 +21,12 @@ from botocore.exceptions import ClientError
 logger = logging.getLogger(__name__)
 
 # Client-side bounds for every table and SSM call. botocore's defaults are 60 s to connect and
-# 60 s per read, so a hung call could hold the daily repo read's thread for many minutes. Each
-# is well under the 30 s bound of the daily read_repos_config activity. Retries keep botocore's
-# default policy (legacy mode: up to 10 tries for DynamoDB), so one hung call can still hold the
-# thread for a few minutes; the read's own deadline answers the activity in 20 s either way.
-BOTO_CONFIG = BotoConfig(connect_timeout=5, read_timeout=10)
+# 60 s per read with up to 10 tries for DynamoDB (legacy mode), so a hung call held the daily
+# repo read's thread for minutes. Here: a page that answers within 15 s is read (the daily
+# read's budget is 20 s), and a fully hung call ends after 2 tries, about 31 s, well under the
+# 2 min start-to-close of the short single-run steps. 2 tries = 1 retry of a throttled or
+# failed call; the activity's own Temporal retries come on top.
+BOTO_CONFIG = BotoConfig(connect_timeout=5, read_timeout=15, retries={"total_max_attempts": 2, "mode": "standard"})
 
 
 class DynamoDBClient:

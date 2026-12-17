@@ -314,3 +314,92 @@ async def test_the_check_is_bounded_while_it_waits_for_a_worker(monkeypatch):
     assert await InvestigateReposWorkflow()._open_runs(["a"]) == {}
     assert asked["schedule_to_close_timeout"] <= timedelta(seconds=60)
     assert asked["retry_policy"].maximum_attempts == 1
+
+
+class _Event:
+    """A start event whose input is the JSON request {"repo_name": name}."""
+
+    def __init__(self, name):
+        from temporalio.api.common.v1 import Payload
+        from temporalio.api.history.v1 import HistoryEvent
+        self.event = HistoryEvent()
+        self.event.workflow_execution_started_event_attributes.input.payloads.append(
+            Payload(metadata={"encoding": b"json/plain"}, data=json.dumps({"repo_name": name}).encode()))
+
+
+class _FakeClient:
+    """Lists the given (workflow id, repo_name) runs; records the page size of each history read."""
+
+    def __init__(self, runs):
+        self.runs, self.page_sizes = runs, []
+
+    async def _list(self):
+        from types import SimpleNamespace
+        for wid, _ in self.runs:
+            yield SimpleNamespace(id=wid, run_id="r")
+
+    def list_workflows(self, query, page_size=None):
+        return self._list()
+
+    def get_workflow_handle(self, wid, run_id=None):
+        name = dict(self.runs)[wid]
+        client = self
+
+        class Handle:
+            async def fetch_history_events(self, page_size=None):
+                client.page_sizes.append(page_size)
+                yield _Event(name).event
+        return Handle()
+
+
+async def test_another_runs_id_is_returned_without_its_userinfo():
+    from temporalio.testing import ActivityEnvironment
+    client = _FakeClient([(f"investigate-single-https://u:{PW}@git.corp/o/r-1", "r")])
+
+    found = await ActivityEnvironment(client=client).run(list_open_single_runs, ["r"])
+
+    assert found == {"runs": {"r": "investigate-single-https://***@git.corp/o/r-1"}}
+    assert client.page_sizes == [1]  # the start event only, not a page of up to 1000 events
+
+
+async def test_the_check_reads_at_most_the_capped_number_of_runs(monkeypatch, caplog):
+    from temporalio.testing import ActivityEnvironment
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(ia, "OPEN_RUNS_MAX", 2)
+    client = _FakeClient([("w1", "a"), ("w2", "b"), ("w3", "c")])
+
+    found = await ActivityEnvironment(client=client).run(list_open_single_runs, ["a", "c"])
+
+    assert found == {"warning": "more than 2 open runs; only the first 2 were checked", "runs": {"a": "w1"}}
+    assert len(client.page_sizes) == 2
+
+
+async def test_the_skip_line_scrubs_an_id_the_check_returns(table, caplog):
+    """The workflow scrubs the id itself too: an older or foreign check may return it raw."""
+    from temporalio import activity
+    caplog.set_level(logging.DEBUG)
+    table(["r"])
+
+    @activity.defn(name="list_open_single_runs")
+    async def raw_check(names: list) -> dict:
+        return {"runs": {"r": f"investigate-single-https://u:{PW}@git.corp/o/r-1"}}
+
+    async with await WorkflowEnvironment.start_time_skipping(data_converter=pydantic_data_converter) as env:
+        async with Worker(env.client, task_queue=QUEUE, workflows=[InvestigateReposWorkflow, StubSingleRun],
+                          activities=[update_repos_list, read_repos_config, raw_check],
+                          workflow_runner=UnsandboxedWorkflowRunner()):
+            handle = await env.client.start_workflow("InvestigateReposWorkflow", {}, id=f"daily-{uuid.uuid4()}",
+                                                     task_queue=QUEUE)
+            events = []
+            for _ in range(300):
+                events = [e async for e in handle.fetch_history_events()]
+                if _cycle_sleep_started(events):
+                    break
+                await asyncio.sleep(0.1)
+            await handle.terminate("test done")
+
+    assert _children(events) == []
+    skipped = [r.getMessage() for r in caplog.records if "Skipped r:" in r.getMessage()]
+    assert skipped == ["Chunk 1: ⊘ Skipped r: a run of this repo is already open "
+                       "(investigate-single-https://***@git.corp/o/r-1); the next cycle runs it"]
+    assert PW not in " ".join(r.getMessage() for r in caplog.records if r.name.startswith("workflows"))
