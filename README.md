@@ -133,7 +133,7 @@ Check out [RepoSwarm's self-analysis](https://github.com/royosherove/repo-swarm-
   <img src="assets/architecture.png" alt="RepoSwarm Architecture" width="100%">
 </p>
 
-**Pipeline:** Cache check → Clone → Type detection → Structure analysis → Prompt selection → AI analysis → Store results → Cleanup
+**Pipeline:** Health check → Clone → Load prompts (for the repo's given type, else `generic`) → Cache check (stops here when nothing changed) → Structure analysis → Dependencies → AI analysis (one call per prompt) → Write the arch file → Push to the arch hub → Save metadata → Cleanup
 
 ---
 
