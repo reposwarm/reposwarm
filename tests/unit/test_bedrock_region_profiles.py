@@ -224,7 +224,7 @@ def _validate(env):
 
 def test_worker_region_message_names_what_bedrock_really_uses():
     assert _validate({"AWS_REGION": "eu-west-1", "AWS_DEFAULT_REGION": "eu-west-1"}) == []
-    only_region = _validate({"AWS_REGION": "eu-west-1"})
-    assert only_region == ["AWS_DEFAULT_REGION not set: DynamoDB uses 'us-east-1'"]
+    assert _validate({"AWS_REGION": "eu-west-1"}) == []  # the table falls back to AWS_REGION
     assert any("Bedrock uses 'us-east-1'" in w for w in _validate({}))
+    assert "AWS_DEFAULT_REGION and AWS_REGION not set: DynamoDB uses 'us-east-1'" in _validate({})
     assert any("set but empty" in w for w in _validate({"AWS_REGION": ""}))
