@@ -225,7 +225,7 @@ def fake_git(tmp_path, monkeypatch, pids):
 def test_the_first_clone_reads_git_auth_failure_on_any_locale(tmp_path, fake_git):
     fake_git.setenv("LC_ALL", "de_DE.UTF-8")
     manager = git_manager.GitRepositoryManager(__import__("logging").getLogger("t"))
-    with pytest.raises(Exception, match="no credential is configured for this host .git: fatal: Authentication failed"):
+    with pytest.raises(Exception, match=r"the worker has none for this host .* \(git: fatal: Authentication failed"):
         manager._clone_repository("https://git.example.invalid/o/r.git", str(tmp_path / "c"))
 
 

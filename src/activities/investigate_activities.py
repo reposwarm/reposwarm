@@ -1668,11 +1668,11 @@ def _git_env_for(repo_url: str) -> dict:
     return {**os.environ, **GitRepositoryManager(logging.getLogger(__name__))._git_auth_env(repo_url)}
 
 
-def _clone_failure(repo_url: str, stderr, returncode=None) -> str:
+def _clone_failure(repo_url: str, stderr, returncode=None, local_dir=None) -> str:
     """git's reason for a failed clone command of repo_url: the git manager's one text (clone_failure)."""
     import logging
     from investigator.core.git_manager import GitRepositoryManager
-    return GitRepositoryManager(logging.getLogger(__name__)).clone_failure(stderr, repo_url, returncode)
+    return GitRepositoryManager(logging.getLogger(__name__)).clone_failure(stderr, repo_url, returncode, local_dir)
 
 
 def _checkout_commit(repo_url: str, repo_path: str, commit: str, groups: Optional["_GitGroups"] = None) -> None:
@@ -1697,12 +1697,13 @@ def _checkout_commit(repo_url: str, repo_path: str, commit: str, groups: Optiona
         # fetch, a full disk): retryable, and not "gone". GIT_NO_LAZY_FETCH: only look locally.
         here = ["git", "-C", repo_path, "cat-file", "-e", f"{commit}^{{commit}}"]
         if _run_git(here, GIT_LOCAL_TIMEOUT_SECONDS, groups, env={**env, "GIT_NO_LAZY_FETCH": "1"}).returncode == 0:
-            raise Exception(f"Checkout of commit {commit} failed: {_clone_failure(repo_url, result.stderr, result.returncode)}")
-        if fetch.returncode != 0 and _UNREACHED.search(fetch.stderr or ""):
-            # Not here, and the server never answered for it (a refused or missing credential, no
-            # connection): retryable with git's reason, not CommitGone (which says it is gone).
+            raise Exception(f"Checkout of commit {commit} failed: {_clone_failure(repo_url, result.stderr, result.returncode, repo_path)}")
+        if fetch.returncode != 0 and not _GONE.search(fetch.stderr or ""):
+            # Not here, and the server did not say it is gone (a refused or missing credential, no
+            # connection, a dropped connection, a 5xx, a killed fetch): retryable with git's reason.
+            # CommitGone (non-retryable) needs the server's own "not our ref" answer.
             raise Exception(f"Failed to clone repository: the fetch of commit {commit} failed: "
-                            f"{_clone_failure(repo_url, fetch.stderr, fetch.returncode)}")
+                            f"{_clone_failure(repo_url, fetch.stderr, fetch.returncode, repo_path)}")
         from temporalio.exceptions import ApplicationError
         raise ApplicationError(f"Commit {commit} of {repo_name_for_log(repo_url)} is no longer in the repository; "
                                "the run cannot read the same files again", type=COMMIT_GONE, non_retryable=True)
@@ -1713,11 +1714,10 @@ def repo_name_for_log(repo_url: str) -> str:
 
 
 COMMIT_GONE = "CommitGone"  # a re-clone cannot check out the run's commit (force-push, deleted branch)
-# git's words for a fetch that never reached an answer about the commit: a credential it could not get
-# or that was refused, or no connection / HTTP error ("unable to access"). A gone commit is a remote
-# error ("not our ref", "couldn't find remote ref"), which these do not match.
-_UNREACHED = re.compile(r"could not read (username|password)|authentication failed|unable to access",
-                        re.IGNORECASE)
+# The server's answer that it does not have the commit (upload-pack's "not our ref", and the forms of
+# older protocol versions and servers). Only this makes a failed fetch of the run's commit CommitGone.
+_GONE = re.compile(r"not our ref|couldn't find remote ref|no such remote ref|unadvertised object",
+                   re.IGNORECASE)
 
 
 def _clone_repository_sync(repo_url: str, repo_name: str, repo_dir: Optional[str] = None,
@@ -1852,7 +1852,7 @@ def _shallow_clone_repository(repo_url: str, target_dir: str, depth: int = 1, lo
         raise Exception("Shallow clone timed out") from None  # str(e) would quote the URL
 
     if result.returncode != 0:
-        raise Exception(f"Shallow clone failed: {_clone_failure(repo_url, result.stderr, result.returncode)}")
+        raise Exception(f"Shallow clone failed: {_clone_failure(repo_url, result.stderr, result.returncode, target_dir)}")
 
     return target_dir
 
@@ -1890,7 +1890,7 @@ def _minimal_clone_repository(repo_url: str, target_dir: str, logger=None,
         result = _run_git(git_c + args, timeout, groups, env=env, text=True)
         if result.returncode != 0:
             # git's reason, not CalledProcessError's text (the command, no reason)
-            raise Exception(f"Minimal clone failed at git {args[0]}: {_clone_failure(repo_url, result.stderr, result.returncode)}")
+            raise Exception(f"Minimal clone failed at git {args[0]}: {_clone_failure(repo_url, result.stderr, result.returncode, target_dir)}")
         return result
 
     # Initialize repository
@@ -1921,7 +1921,7 @@ def _minimal_clone_repository(repo_url: str, target_dir: str, logger=None,
         raise Exception("Minimal fetch timed out") from None
 
     if result.returncode != 0:
-        raise Exception(f"Minimal fetch failed: {_clone_failure(repo_url, result.stderr, result.returncode)}")
+        raise Exception(f"Minimal fetch failed: {_clone_failure(repo_url, result.stderr, result.returncode, target_dir)}")
 
     # Checkout the fetched branch
     run(['checkout', 'FETCH_HEAD'], 600, auth_env)

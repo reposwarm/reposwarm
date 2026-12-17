@@ -20,9 +20,9 @@ GIT_CLONE_TIMEOUT_SECONDS = 540
 GIT_PULL_TIMEOUT_SECONDS = 540
 GIT_PUSH_TIMEOUT_SECONDS = 540
 
-# git's own reason for a failure: its fatal/error/remote lines. Progress and "Cloning into '<dir>'..."
+# git's own reason for a failure: its fatal/error/remote lines and a push's "! [rejected]" lines. Progress and "Cloning into '<dir>'..."
 # lines are left out (a local path).
-_REASON_LINE = re.compile(r"^(fatal|error|remote):", re.IGNORECASE)
+_REASON_LINE = re.compile(r"^(fatal|error|remote):|^! \[", re.IGNORECASE)  # "! [rejected] …" (push)
 # What git says when the server wanted a credential it did not get, or refused the one it got.
 _NEEDS_CREDENTIAL = ("could not read username", "could not read password", "authentication failed",
                      "returned error: 401", "returned error: 403")
@@ -270,15 +270,18 @@ class GitRepositoryManager:
             'azure': "Azure DevOps",
         }.get(self._provider_for_url(url) or '', "unknown")
 
-    def clone_failure(self, stderr, repo_url: str, returncode=None) -> str:
+    def clone_failure(self, stderr, repo_url: str, returncode=None, local_dir=None) -> str:
         """The one text for a failed git command of a clone of repo_url, used by every clone path.
 
         stderr must be _run_git's (secrets and URL passwords masked, its end kept). The text is git's
         own reason (git_reason, through _sanitize_error_message), and when git was refused or could not get a user name: the URL's own
-        password, the provider's token, or (no credential applies to this host) that plainly.
+        password, the provider's token, or (the host rule gives no credential for this host) that plainly.
+        local_dir (the clone's dir) is shown as `<clone dir>`.
         """
         # _sanitize_error_message also masks the provider user names, as the clone error did before.
         reason = self._sanitize_error_message(git_reason(stderr, returncode))
+        for path in sorted({local_dir, local_dir and os.path.realpath(local_dir)} - {None, ''}, key=len, reverse=True):
+            reason = reason.replace(path, '<clone dir>')  # git names the dir in e.g. "Permission denied"
         low = reason.lower()
         if "authentication failed" in low:
             # A password in the URL is what git sent (it asks no helper then), so the
@@ -290,8 +293,8 @@ class GitRepositoryManager:
                 return f"Authentication failed for {self._detect_provider_name(repo_url)}. Check credentials."
         if (any(sign in low for sign in _NEEDS_CREDENTIAL) and not self._get_credentials_for_url(repo_url)
                 and urlparse(repo_url).password is None):
-            return ("the server wants a credential and no credential is configured for this host "
-                    f"(git: {reason})")
+            return ("the server wants a credential and the worker has none for this host (no provider "
+                    f"token or password in its environment applies to it) (git: {reason})")
         return reason
 
     def _sanitize_error_message(self, error_msg: str) -> str:
@@ -335,8 +338,12 @@ class GitRepositoryManager:
             env = {**os.environ, **self._git_auth_env(repo.remotes.origin.url)}
             end = time.monotonic() + GIT_PULL_TIMEOUT_SECONDS
             for step in ('fetch', 'pull'):
-                self._git(['git', '-C', repo_dir, step, '-v', '--', 'origin'], end - time.monotonic(), env,
-                          git.exc.GitCommandError)
+                try:
+                    self._git(['git', '-C', repo_dir, step, '-v', '--', 'origin'], end - time.monotonic(), env)
+                except subprocess.CalledProcessError as e:
+                    # git's reason, without the command line and its -C <dir> (as GitPython raised it before)
+                    reason = self.clone_failure(e.stderr, repo.remotes.origin.url, e.returncode, repo_dir)
+                    raise git.exc.GitCommandError(['git', step], e.returncode, reason) from None
 
             self.logger.info(f"Repository successfully updated at: {repo_dir}")
             return repo_dir
@@ -380,7 +387,7 @@ class GitRepositoryManager:
 
         except subprocess.CalledProcessError as e:
             # e.stderr is _run_git's (masked, capped); str(e) would show the command line and dir.
-            reason = self.clone_failure(e.stderr, repo_location, e.returncode)
+            reason = self.clone_failure(e.stderr, repo_location, e.returncode, target_dir)
             self.logger.error(f"Git clone failed: {reason}")
 
             # A resource issue: git killed (an OOM kill is -9)
@@ -442,7 +449,7 @@ class GitRepositoryManager:
                 self.logger.error("Even shallow clone was killed - severe resource constraints")
                 return self._minimal_clone_fallback(repo_location, target_dir)
             
-            raise Exception(f"Shallow clone failed: {self.clone_failure(e.stderr, repo_location, e.returncode)}")
+            raise Exception(f"Shallow clone failed: {self.clone_failure(e.stderr, repo_location, e.returncode, target_dir)}")
         except subprocess.TimeoutExpired:
             raise Exception("Shallow clone timed out") from None
     
@@ -492,7 +499,7 @@ class GitRepositoryManager:
             
         except subprocess.CalledProcessError as e:
             # Not str(e): it is the command line with the clone dir, and drops git's reason.
-            raise Exception(f"Minimal clone failed: {self.clone_failure(e.stderr, repo_location, e.returncode)}")
+            raise Exception(f"Minimal clone failed: {self.clone_failure(e.stderr, repo_location, e.returncode, target_dir)}")
         except subprocess.TimeoutExpired:
             raise Exception("Minimal clone timed out") from None
     

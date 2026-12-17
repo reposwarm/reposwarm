@@ -24,7 +24,7 @@ from investigator.core import git_manager as gm  # noqa: E402
 TOKEN = "glpat-FAKE-core23-token"  # fake
 PW = "FAKE-core23-pw"  # fake
 PREFIX = "Failed to clone repository"
-NO_CRED = "the server wants a credential and no credential is configured for this host"
+NO_CRED = "the server wants a credential and the worker has none for this host (no provider token or password in its environment applies to it)"
 REAL_GIT = shutil.which("git")
 LOG = logging.getLogger("t")
 
@@ -423,3 +423,98 @@ async def test_the_hub_git_job_heartbeats_while_git_runs():
     env.on_heartbeat = lambda *d: beats.append(d)
     await env.run(ia._git_job, gm._GitGroups(), "git:pushing", time.sleep, 2.5)
     assert len(beats) >= 2 and beats[0] == ("git:pushing",)
+
+
+# --- blind helper findings (CORE-23 round 1) --------------------------------------------------
+
+def _clone_lacking_commit(tmp_path, url):
+    src, clone = tmp_path / "src", tmp_path / "clone"
+    subprocess.run([REAL_GIT, "init", "-q", str(src)], check=True)
+    subprocess.run([REAL_GIT, "-C", str(src), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                    "--allow-empty", "-m", "x"], check=True)
+    subprocess.run([REAL_GIT, "clone", "-q", str(src), str(clone)], check=True)
+    subprocess.run([REAL_GIT, "-C", str(clone), "remote", "set-url", "origin", url], check=True)
+    return str(clone)
+
+
+@pytest.mark.parametrize("origin", ["dropped", "closed_port", "killed"])
+def test_a_pinned_fetch_that_got_no_gone_answer_is_retryable(origin, tmp_path, monkeypatch):
+    """Only the server's own "not our ref" makes CommitGone: a dropped connection, a refused
+    connection or a killed fetch is retryable."""
+    if origin == "dropped":
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(4)
+
+        def drop():
+            while True:
+                try:
+                    sock.accept()[0].close()
+                except OSError:
+                    return
+        threading.Thread(target=drop, daemon=True).start()
+        url = f"http://127.0.0.1:{sock.getsockname()[1]}/o/r.git"
+    else:
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        url = f"git://127.0.0.1:{sock.getsockname()[1]}/r.git"  # bound, not listening: refused
+    clone = _clone_lacking_commit(tmp_path, url)
+    if origin == "killed":
+        real = ia._run_git
+
+        def kill_fetch(cmd, *a, **k):
+            if "fetch" in cmd:
+                return subprocess.CompletedProcess(cmd, -9, "", "")
+            return real(cmd, *a, **k)
+        monkeypatch.setattr(ia, "_run_git", kill_fetch)
+    try:
+        with pytest.raises(Exception) as e:
+            ia._checkout_commit(url, clone, "a" * 40)
+    finally:
+        sock.close()
+    assert type(e.value) is Exception
+    assert str(e.value).startswith(f"{PREFIX}: the fetch of commit {'a' * 40} failed:")
+    assert clone not in str(e.value)
+
+
+def test_gits_text_names_the_clone_dir_not_its_path(tmp_path):
+    bare = tmp_path / "b.git"
+    subprocess.run([REAL_GIT, "init", "-q", "--bare", str(bare)], check=True)
+    for name, call in (("first", lambda d: gm.GitRepositoryManager(LOG)._clone_repository(f"file://{bare}", d)),
+                       ("act_shallow", lambda d: ia._shallow_clone_repository(f"file://{bare}", d, logger=LOG)),
+                       ("act_minimal", lambda d: ia._minimal_clone_repository(f"file://{bare}", d, logger=LOG))):
+        parent = tmp_path / name
+        parent.mkdir()
+        target = parent / "c"
+        target.mkdir()
+        target.chmod(0o555)
+        real = gm.GitRepositoryManager._ensure_clean_directory
+        try:
+            gm.GitRepositoryManager._ensure_clean_directory = lambda self, d: None  # keep it read-only
+            text = _err(lambda: call(str(target)))
+        finally:
+            gm.GitRepositoryManager._ensure_clean_directory = real
+            target.chmod(0o755)
+        assert "<clone dir>" in text and str(tmp_path) not in text, (name, text)
+
+
+def test_a_failed_update_says_gits_reason_without_the_command_or_dir(refusing, tmp_path):
+    import git
+    repo = _repo_with_origin(tmp_path, refusing.url)
+    with pytest.raises(git.exc.GitCommandError) as e:
+        gm.GitRepositoryManager(LOG)._update_repository(repo, refusing.url)
+    assert NO_CRED in str(e.value) and repo not in str(e.value) and str(tmp_path) not in str(e.value)
+
+
+def test_a_rejected_push_keeps_gits_rejected_line(tmp_path):
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@t"}
+    bare, a, b = tmp_path / "b.git", tmp_path / "a", tmp_path / "bb"
+    subprocess.run([REAL_GIT, "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    for d in (a, b):
+        subprocess.run([REAL_GIT, "clone", "-q", str(bare), str(d)], check=True, capture_output=True)
+        subprocess.run([REAL_GIT, "-C", str(d), "checkout", "-q", "-b", "main"], check=True)
+        subprocess.run([REAL_GIT, "-C", str(d), "commit", "-q", "--allow-empty", "-m", d.name], check=True, env=env)
+    subprocess.run([REAL_GIT, "-C", str(a), "push", "-q", "origin", "main"], check=True, capture_output=True)
+    result = gm.GitRepositoryManager(LOG).push_with_authentication(str(b), "main")
+    assert result["status"] == "failed" and "! [rejected]" in result["message"]

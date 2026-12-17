@@ -64,8 +64,9 @@ def test_without_a_url_password_the_provider_is_named_as_before(failing_git, url
 def test_a_host_with_no_credential_says_so_and_names_no_provider(failing_git):
     """CORE-23 (R11-1): no provider's credential applies to this host: say that, with git's reason."""
     assert _clone_error(failing_git, "https://git.example.invalid/o/r.git") == (
-        f"{PREFIX}: the server wants a credential and no credential is configured for this host "
-        "(git: fatal: Authentication failed for 'https://git.corp/o/r.git/')")
+        f"{PREFIX}: the server wants a credential and the worker has none for this host (no provider token "
+        "or password in its environment applies to it) (git: fatal: Authentication failed for "
+        "'https://git.corp/o/r.git/')")
 
 
 async def test_the_activity_says_the_prefix_once_for_the_git_managers_errors(failing_git):
