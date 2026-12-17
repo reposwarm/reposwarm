@@ -306,7 +306,7 @@ RepoSwarm was born out of a hackathon at [Verbit](https://verbit.ai/), built by:
 
 ---
 
-## Recent Fixes (2026-03-23)
+## Fixes from March 2026 (2026-03-23)
 
 ### 🔧 DynamoDB Local — Table Creation Fails on Fresh Install
 
@@ -364,7 +364,7 @@ RepoSwarm was born out of a hackathon at [Verbit](https://verbit.ai/), built by:
 
 **Symptom:** The "Auto-Discover from CodeCommit" button implied discovery only worked with AWS CodeCommit.
 
-**Fix:** Button text updated to "Auto-Discover". Discovery works with GitHub, GitLab, Azure DevOps, Bitbucket, and CodeCommit based on your configured git provider. Multi-provider auto-discovery across all supported git providers is coming imminently.
+**Fix:** Button text updated to "Auto-Discover". Discovery works with GitHub, GitLab, Azure DevOps, Bitbucket, and CodeCommit based on your configured git provider.
 
 ---
 
