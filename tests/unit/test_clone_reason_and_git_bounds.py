@@ -752,7 +752,7 @@ def test_the_scrub_on_bad_bytes_costs_by_the_kept_size():
 
 
 def test_the_window_grows_when_cleaning_shrinks_it():
-    text = "fatal: the real reason\n" + "\x1b[0m" * 3000
+    text = "fatal: the real reason\n" + "\x00" * 12000  # removed: the 1st window keeps under 4000 chars
     assert "fatal: the real reason" in gp._safe_stderr(text, R3_ENV)
 
 
@@ -787,6 +787,77 @@ def test_overlapping_secrets_and_a_secret_inside_anothers_base64_are_both_masked
     bb = _b64(b2.encode())
     out = gp._safe_stderr(f"x {bb} y\n", {"GITHUB_TOKEN": bb[2:12], "GITLAB_TOKEN": b2})
     assert bb[4:-4] not in out and bb[12:20] not in out, out
+
+
+HT = "ghp_FAKEfakeFAKEfake0123456789abcdefABCD"
+GC = "0123456789abcdef0123456789abcdef01234567"
+
+
+@pytest.mark.parametrize("said", ["\x1b" + HT, "\x1b[1" + HT, "\x9b" + HT, "\x1b(" + HT, "\x1b#" + HT,
+                                  HT[:10] + "\x1b" + HT[10:]], ids=["esc", "csi", "c1_csi", "charset", "esc_hash", "esc_in"])
+def test_an_escape_next_to_a_token_never_eats_part_of_it(said):
+    out = gp._safe_stderr(f"remote: {said}\n", {"GITHUB_TOKEN": HT})
+    assert "FAKEfake" not in out and "0123456789" not in out, out
+
+
+def test_a_cut_remote_line_cannot_pose_as_gits_fatal_line():
+    g = f"fatal: couldn't find remote ref {GC}\n"
+    tail = "fatal: protocol error: bad pack header\n"
+    said = "remote: " + g + "remote: " + "p" * (4000 - len(g) - len(tail) - 9) + "\n" + tail
+    for text in (said, "remote: x\n" * 5000 + said):
+        out = gp._safe_stderr(text.encode(), {"GITHUB_TOKEN": HT}).decode()
+        assert not ia._commit_gone(subprocess.CompletedProcess([], 128, "", out), GC), out[:120]
+
+
+def test_an_escape_string_never_swallows_a_sign_line():
+    said = ("remote: hi\x1b]\nerror: RPC failed; HTTP 500 curl 22 The requested URL returned error: 500\n" + "\n" * 200
+            + "\x07" + f"fatal: couldn't find remote ref {GC}\n")
+    out = gp._safe_stderr(said, {"GITHUB_TOKEN": HT})
+    assert "returned error: 500" in out and not ia._commit_gone(subprocess.CompletedProcess([], 128, "", out), GC)
+
+
+def test_a_whole_first_kept_line_keeps_its_sign():
+    line = "fatal: Authentication failed for 'https://x-access-token@github.com/o/r/'\n"
+    out = gp._safe_stderr(("a" * 3000 + "\n" + line + "z" * (4000 - len(line))).encode(), {}).decode()
+    assert "Authentication failed" in out, out[:120]
+
+
+def test_a_secret_across_the_kept_start_when_cleaning_shrank_the_window():
+    """The window grew to its cap and cleaned to just over `start`: a token across `start` is masked whole."""
+    env = {"GITHUB_TOKEN": HT}
+    _, reach = gp._secret_patterns(env, None)
+    start = reach + 4
+    body = "y" * (start - 10) + HT + "z" * 80 + "\n"
+    out = gp._safe_stderr("\x00" * 400_000 + body, env)
+    assert "FAKEfake" not in out and HT[10:] not in out and out.rstrip().endswith("z" * 80), out[:200]
+
+
+def test_a_token_across_the_raw_window_start_never_shows_when_the_window_is_at_its_cap():
+    """The window grew to _WINDOW_MAX (it is mostly NULs, removed): its start splits a token. The part in
+    the window is within `start` of it, so it is not kept."""
+    env = {"GITHUB_TOKEN": HT}
+    end = "\nfatal: end\n"
+    window = HT[10:] + "\x00" * (gp._WINDOW_MAX - len(HT[10:]) - len(end)) + end
+    out = gp._safe_stderr("y" * 1000 + HT[:10] + window, env)
+    assert HT[14:20] not in out and HT[24:30] not in out, out[:200]  # nothing kept here (stated limit)
+
+
+def test_a_wide_gapped_form_across_the_window_start_never_shows():
+    """A %-encoded token with a 64-space `remote:` gap inside every escape: one match is longer than the
+    kept text, so the window and the drop must cover reach, not only the ANSI bound."""
+    gap = "\nremote:" + " " * 64
+    said = gap.join("%" + gap + f"{b:02X}"[0] + gap + f"{b:02X}"[1] for b in HT.encode())
+    env = {"GITHUB_TOKEN": HT}
+    tail = "fatal: the tail line\n" * 300
+    _, reach = gp._secret_patterns(env, None)
+    size = reach + gp._ANSI_MAX_LEN + 8 + gp.GIT_STDERR_KEEP_CHARS + 64
+    for into in (10, len(said) // 3, len(said) // 2, len(said) - 2000):
+        # `said` begins `len(said) - into` chars before the window start (the window is counted from the end)
+        text = "y" * (10**6 - (len(said) - into)) + said + "y" * (size - into - len(tail)) + tail
+        out = gp._safe_stderr(text, env).replace(gap, "")
+        enc = "".join(f"%{b:02X}" for b in HT.encode())
+        for i in range(0, len(enc) - 6, 3):
+            assert enc[i:i + 6] not in out, (into, enc[i:i + 6])
 
 
 def test_the_url_safe_base64_of_a_secret_is_masked():

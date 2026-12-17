@@ -256,7 +256,7 @@ def test_huge_stderr_is_cut_to_its_end(pids):
     started = time.monotonic()
     err = git_process._run_git(sh(pids, body), 60, text=True).stderr
     assert len(err) < git_process.GIT_STDERR_KEEP_CHARS + 100
-    assert err.startswith(f"[{30_000_035 - git_process.GIT_STDERR_KEEP_CHARS} earlier characters cut]\n")
+    assert err.startswith(f"[{30_000_035 - git_process.GIT_STDERR_KEEP_CHARS} earlier characters cut] ")  # the cut first line follows on the notice line
     assert err.endswith("fatal: Authentication failed for x\n")
     assert time.monotonic() - started < 20
 
