@@ -155,10 +155,18 @@ def test_git_reason_of_a_killed_git_with_no_output_names_the_signal():
 def test_git_reason_of_a_killed_git_that_only_named_its_clone_dir_names_the_signal():
     killed = "git was killed by signal 9 (an out-of-memory kill is signal 9)"
     assert gm.git_reason("Cloning into '/app/src/temp/r_1234'...\n", -9) == killed
-    assert gm.git_reason("Cloning into 'x'...\nReceiving objects:  45% (450/1000)\n", -15) == \
-        "git was killed by signal 15 (an out-of-memory kill is signal 9)"
+    assert gm.git_reason("Cloning into bare repository 'x'...\n", -9) == killed
     # git's own reason still wins when it gave one before it was killed.
     assert gm.git_reason("Cloning into 'x'...\nfatal: early EOF\n", -9) == "fatal: early EOF"
+
+
+def test_git_reason_of_a_killed_git_keeps_a_last_line_that_is_not_the_clone_dir_line():
+    killed = "git was killed by signal 13 (an out-of-memory kill is signal 9)"
+    ssh = "ssh: connect to host h port 22: Connection timed out"
+    assert gm.git_reason(f"{ssh}\n", -13) == f"{killed}; {ssh}"
+    assert gm.git_reason(f"Cloning into 'x'...\n{ssh}\n", -13) == f"{killed}; {ssh}"
+    assert gm.git_reason("Cloning into 'x'...\nReceiving objects:  45% (450/1000)\n", -13) == \
+        f"{killed}; Receiving objects:  45% (450/1000)"
 
 
 # --- every clone path, real git, no credential for the host --------------------------------------
