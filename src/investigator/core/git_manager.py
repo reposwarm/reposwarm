@@ -23,6 +23,8 @@ GIT_PUSH_TIMEOUT_SECONDS = 540
 # git's own reason for a failure: its fatal/error/remote lines and a push's "! [rejected]" lines. Progress and "Cloning into '<dir>'..."
 # lines are left out (a local path).
 _REASON_LINE = re.compile(r"^(fatal|error|remote):|^! \[", re.IGNORECASE)  # "! [rejected] …" (push)
+# git clone's first line, written before any work: it names the clone dir, never a reason.
+_CLONING_INTO_LINE = re.compile(r"^Cloning into (bare repository )?'.*'\.\.\.$")
 # What git says when the server wanted a credential it did not get, or refused the one it got.
 _NEEDS_CREDENTIAL = ("could not read username", "could not read password", "authentication failed",
                      "returned error: 401", "returned error: 403")
@@ -43,16 +45,21 @@ _HELPER = (
 def git_reason(stderr, returncode=None) -> str:
     """git's own reason from a failed command's stderr as _run_git returns it (masked and capped by
     _safe_stderr, not masked again here): its fatal/error/remote lines, else its last line. A git
-    killed by a signal (an OOM kill is -9) often writes nothing: then that is said."""
+    killed by a signal (an OOM kill is -9) that gave no such line: the signal is named, followed
+    by the last line unless that is only git's "Cloning into '<dir>'..." line."""
     if isinstance(stderr, bytes):
         stderr = stderr.decode("utf-8", "replace")
     lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
-    kept = [line for line in lines if _REASON_LINE.match(line)] or lines[-1:]
-    if kept:
-        return "; ".join(kept)
+    reasons = [line for line in lines if _REASON_LINE.match(line)]
+    if reasons:
+        return "; ".join(reasons)
+    last = lines[-1] if lines else ""
     if returncode is not None and returncode < 0:
-        return f"git was killed by signal {-returncode} (an out-of-memory kill is signal 9)"
-    return "git gave no reason"
+        killed = f"git was killed by signal {-returncode} (an out-of-memory kill is signal 9)"
+        if not last or _CLONING_INTO_LINE.match(last):
+            return killed
+        return f"{killed}; {last}"
+    return last or "git gave no reason"
 
 
 class GitRepositoryManager:
