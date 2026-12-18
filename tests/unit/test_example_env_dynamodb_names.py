@@ -18,6 +18,6 @@ def names_read_by_the_worker():
 
 @pytest.mark.parametrize("example", EXAMPLES)
 def test_every_dynamodb_name_in_an_example_is_read_by_the_worker(example):
-    written = set(re.findall(r"[A-Z_]*DYNAMODB_[A-Z_]+", (REPO / example).read_text()))
+    written = set(re.findall(r"[A-Z0-9_]*DYNAMODB_[A-Z0-9_]+", (REPO / example).read_text()))
     assert written, f"{example} names no DynamoDB setting: is this test still looking at the right file?"
     assert written - names_read_by_the_worker() == set()
