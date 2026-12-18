@@ -152,6 +152,15 @@ def test_git_reason_of_a_killed_git_with_no_output_names_the_signal():
     assert gm.git_reason("odd last line\n", 1) == "odd last line"
 
 
+def test_git_reason_of_a_killed_git_that_only_named_its_clone_dir_names_the_signal():
+    killed = "git was killed by signal 9 (an out-of-memory kill is signal 9)"
+    assert gm.git_reason("Cloning into '/app/src/temp/r_1234'...\n", -9) == killed
+    assert gm.git_reason("Cloning into 'x'...\nReceiving objects:  45% (450/1000)\n", -15) == \
+        "git was killed by signal 15 (an out-of-memory kill is signal 9)"
+    # git's own reason still wins when it gave one before it was killed.
+    assert gm.git_reason("Cloning into 'x'...\nfatal: early EOF\n", -9) == "fatal: early EOF"
+
+
 # --- every clone path, real git, no credential for the host --------------------------------------
 
 def _paths(tmp_path, oom_git):
