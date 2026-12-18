@@ -151,7 +151,7 @@ if [[ $REPLY =~ ^[Yy]$ ]]; then
         sed -i'' "s|^# AWS_SECRET_ACCESS_KEY=.*|AWS_SECRET_ACCESS_KEY=$aws_secret_key|" .env.local
         sed -i'' "s|^# AWS_REGION=.*|AWS_REGION=$aws_region|" .env.local
         if [ -n "$dynamodb_endpoint" ]; then
-            sed -i'' "s|^# DYNAMODB_ENDPOINT_URL=.*|DYNAMODB_ENDPOINT_URL=$dynamodb_endpoint|" .env.local
+            sed -i'' "s|^# DYNAMODB_ENDPOINT=.*|DYNAMODB_ENDPOINT=$dynamodb_endpoint|" .env.local
         fi
         echo "✅ AWS configuration set"
     else
