@@ -466,7 +466,8 @@ class GitRepositoryManager:
         Credentials go to git through the child's environment only.
         """
         self.logger.info("Attempting minimal clone with aggressive optimizations")
-        os.makedirs(target_dir, exist_ok=True)
+        # The killed clone before this one may have left a .git that already has `origin`.
+        self._ensure_clean_directory(target_dir)
         # Also needed by checkout: --filter=blob:none fetches the blobs lazily.
         env = {**os.environ, **self._git_auth_env(repo_location)}
         
