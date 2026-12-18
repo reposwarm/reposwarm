@@ -167,6 +167,9 @@ def test_git_reason_of_a_killed_git_keeps_a_last_line_that_is_not_the_clone_dir_
     assert gm.git_reason(f"Cloning into 'x'...\n{ssh}\n", -13) == f"{killed}; {ssh}"
     assert gm.git_reason("Cloning into 'x'...\nReceiving objects:  45% (450/1000)\n", -13) == \
         f"{killed}; Receiving objects:  45% (450/1000)"
+    # Only git's own line is dropped, not any line that starts and ends like it.
+    for said in ("Cloning into production failed: disk full...", "Cloning into 'x'... Authentication failed ..."):
+        assert gm.git_reason(f"{said}\n", -13) == f"{killed}; {said}"
 
 
 # --- every clone path, real git, no credential for the host --------------------------------------
