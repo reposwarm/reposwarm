@@ -43,16 +43,17 @@ _HELPER = (
 def git_reason(stderr, returncode=None) -> str:
     """git's own reason from a failed command's stderr as _run_git returns it (masked and capped by
     _safe_stderr, not masked again here): its fatal/error/remote lines, else its last line. A git
-    killed by a signal (an OOM kill is -9) often writes nothing: then that is said."""
+    killed by a signal (an OOM kill is -9) gives no such line, only progress like "Cloning into
+    ...", or nothing: then the signal is named."""
     if isinstance(stderr, bytes):
         stderr = stderr.decode("utf-8", "replace")
     lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
-    kept = [line for line in lines if _REASON_LINE.match(line)] or lines[-1:]
-    if kept:
-        return "; ".join(kept)
+    reasons = [line for line in lines if _REASON_LINE.match(line)]
+    if reasons:
+        return "; ".join(reasons)
     if returncode is not None and returncode < 0:
         return f"git was killed by signal {-returncode} (an out-of-memory kill is signal 9)"
-    return "git gave no reason"
+    return lines[-1] if lines else "git gave no reason"
 
 
 class GitRepositoryManager:
