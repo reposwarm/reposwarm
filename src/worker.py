@@ -113,8 +113,13 @@ def validate_environment():
     temporal_queue = os.getenv('TEMPORAL_TASK_QUEUE', 'investigate-task-queue')
     logger.info(f"  ✓ Temporal task queue: {temporal_queue}")
 
-    temporal_identity = os.getenv('TEMPORAL_IDENTITY', 'investigate-worker')
-    logger.info(f"  ✓ Temporal identity: {temporal_identity}")
+    # Only reported here: investigate_worker.get_temporal_config builds the real default.
+    temporal_identity = os.getenv('TEMPORAL_IDENTITY')
+    if temporal_identity:
+        logger.info(f"  ✓ Temporal identity: {temporal_identity}")
+    else:
+        logger.info("  ✓ Temporal identity: investigate-worker-<hostname>-<pid>-<6 random hex> "
+                    "(TEMPORAL_IDENTITY not set, each worker process gets its own)")
 
     if os.getenv('TEMPORAL_API_KEY'):
         logger.info("  ✓ Temporal API key present (for Temporal Cloud)")
@@ -220,13 +225,13 @@ async def main():
     - GITHUB_TOKEN: GitHub personal access token for repository access
     - AWS_ACCESS_KEY_ID: AWS access key for DynamoDB
     - AWS_SECRET_ACCESS_KEY: AWS secret key for DynamoDB
-    - AWS_DEFAULT_REGION: AWS region (e.g., us-east-1, eu-west-1)
 
     Optional environment variables:
+    - AWS_DEFAULT_REGION, else AWS_REGION: AWS region of the DynamoDB table (default: us-east-1)
     - TEMPORAL_SERVER_URL: Temporal server URL (default: localhost:7233)
     - TEMPORAL_NAMESPACE: Temporal namespace (default: default)
     - TEMPORAL_TASK_QUEUE: Task queue name (default: investigate-task-queue)
-    - TEMPORAL_IDENTITY: Worker identity (default: investigate-worker)
+    - TEMPORAL_IDENTITY: Worker identity (default: investigate-worker-<hostname>-<pid>-<6 random hex>)
     - TEMPORAL_API_KEY: Temporal Cloud API key (optional, for cloud deployment)
     - PROMPT_CONTEXT_STORAGE: Storage backend (default: auto)
     - DYNAMODB_TABLE_NAME: DynamoDB table name (recommended for production)
