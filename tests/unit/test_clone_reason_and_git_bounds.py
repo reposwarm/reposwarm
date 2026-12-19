@@ -290,6 +290,128 @@ def test_a_killed_minimal_clone_names_the_kill_not_a_command_line(tmp_path, oom_
                     "(an out-of-memory kill is signal 9)")
 
 
+# --- which failures start the low-memory fallback clones (AUD-CORE-14) ---------------------------
+
+INDEX_PACK_DIED = ["fatal: fetch-pack: invalid index-pack output",  # git 2.50, also after an out-of-memory kill
+                   "error: index-pack died of signal 9\nfatal: index-pack failed"]
+PLAIN_FAILURES = [
+    "fatal: repository 'https://h/o/r.git/' not found",
+    "remote: Repository not found.\nfatal: Authentication failed for 'https://h/o/r.git/'",
+    "fatal: unable to access 'https://h/o/r.git/': Could not resolve host: h",
+    "fatal: '/no/such/repo' does not appear to be a git repository\nfatal: Could not read from remote repository.",
+    # index-pack ended for a reason git gives: not a silent death.
+    "error: RPC failed; curl 18 transfer closed\nfatal: early EOF\nfatal: fetch-pack: invalid index-pack output",
+    "fatal: write error: No space left on device\nfatal: fetch-pack: invalid index-pack output",
+]
+
+
+@pytest.fixture
+def failing_git(tmp_path, monkeypatch):
+    """`git` on PATH that, for the clone kinds in FAILS (full, shallow), writes SAID and exits 128, else real git."""
+    bin_dir = tmp_path / "failing-bin"
+    bin_dir.mkdir()
+    (bin_dir / "git").write_text(
+        "#!/bin/bash\nkind=\nfor a in \"$@\"; do [ \"$a\" = clone ] && kind=full; done\n"
+        "[ \"$kind\" = full ] && case \" $* \" in *' --depth '*) kind=shallow;; esac\n"
+        "[ -n \"$kind\" ] && case \",$FAILS,\" in *\",$kind,\"*) "
+        "printf '%s\\n' \"Cloning into 'x'...\" \"$SAID\" >&2; exit 128;; esac\n"
+        f"exec {REAL_GIT} \"$@\"\n")
+    (bin_dir / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    def fail(kinds, said):
+        monkeypatch.setenv("FAILS", kinds)
+        monkeypatch.setenv("SAID", said)
+    return fail
+
+
+def _source_repo(tmp_path):
+    src = tmp_path / "source"
+    subprocess.run([REAL_GIT, "init", "-q", "-b", "main", str(src)], check=True)
+    (src / "f.txt").write_text("x\n")
+    subprocess.run([REAL_GIT, "-C", str(src), "add", "f.txt"], check=True)
+    subprocess.run([REAL_GIT, "-C", str(src), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"],
+                   check=True)
+    return f"file://{src}"
+
+
+def _count_git(monkeypatch):
+    """The git commands the manager runs from here on."""
+    calls, real = [], gm._run_git
+
+    def counting(cmd, *a, **k):
+        calls.append(cmd)
+        return real(cmd, *a, **k)
+    monkeypatch.setattr(gm, "_run_git", counting)
+    return calls
+
+
+@pytest.mark.parametrize("said", INDEX_PACK_DIED)
+@pytest.mark.parametrize("kinds", ["full", "full,shallow"])
+def test_a_clone_whose_index_pack_died_is_tried_again_with_less_history(kinds, said, failing_git, tmp_path):
+    failing_git(kinds, said)
+    target = str(tmp_path / "clone")
+
+    assert gm.GitRepositoryManager(LOG)._clone_repository(_source_repo(tmp_path), target) == target
+    assert os.path.exists(os.path.join(target, "f.txt"))
+
+
+@pytest.mark.parametrize("said", PLAIN_FAILURES)
+def test_a_plain_clone_failure_is_not_tried_again(said, failing_git, tmp_path, monkeypatch):
+    failing_git("full,shallow", said)
+    calls = _count_git(monkeypatch)
+
+    text = _err(lambda: gm.GitRepositoryManager(LOG)._clone_repository(_source_repo(tmp_path), str(tmp_path / "c")))
+
+    assert len(calls) == 1
+    assert text.startswith(f"{PREFIX}: ") and "hallow" not in text and "inimal" not in text
+
+
+# --- "Killed" in a repo's name is not a kill (AUD-CORE-15) ---------------------------------------
+
+def test_a_repo_named_killed_that_fails_once_is_cloned_once(tmp_path, monkeypatch):
+    calls = _count_git(monkeypatch)
+    url, target = f"file://{tmp_path}/none/KilledBuildsTracker", str(tmp_path / "KilledBuildsTracker_1a2b3c4d")
+
+    text = _err(lambda: gm.GitRepositoryManager(LOG)._clone_repository(url, target))
+
+    assert len(calls) == 1
+    assert text.startswith(f"{PREFIX}: fatal: ") and "hallow" not in text and "inimal" not in text
+
+
+@pytest.mark.parametrize("name", ["index-pack failed", "invalid index-pack output"])
+def test_a_repo_named_like_gits_index_pack_text_that_fails_once_is_cloned_once(name, refusing, tmp_path, monkeypatch):
+    """git quotes the URL in its one fatal line; the name in it is not git's own index-pack line."""
+    calls = _count_git(monkeypatch)
+    url = f"http://127.0.0.1:{refusing.port}/o/{name}-nope"
+
+    text = _err(lambda: gm.GitRepositoryManager(LOG)._clone_repository(url, str(tmp_path / "c")))
+
+    assert name in text and len(calls) == 1
+    assert text.startswith(f"{PREFIX}: ") and "hallow" not in text and "inimal" not in text
+
+
+def test_a_failed_shallow_clone_of_a_repo_named_killed_is_not_tried_again(tmp_path, oom_git, monkeypatch):
+    oom_git("full")  # the full clone is killed, so the shallow clone runs and fails by itself
+    calls = _count_git(monkeypatch)
+    url, target = f"file://{tmp_path}/none/KilledBuildsTracker", str(tmp_path / "KilledBuildsTracker_1a2b3c4d")
+
+    text = _err(lambda: gm.GitRepositoryManager(LOG)._clone_repository(url, target))
+
+    assert len(calls) == 2
+    assert text.startswith(f"{PREFIX} even with shallow clone: Shallow clone failed: fatal: ") and "inimal" not in text
+
+
+@pytest.mark.parametrize("said", ["Killed", "remote: Killed", "bash: line 1: 4242 Killed    git-upload-pack 'o/r.git'",
+                                  "bash: line 1: 77 Killed: 9   git-upload-pack 'o/r.git'",  # bash on macOS
+                                  "remote: Killed."])
+def test_the_word_killed_standing_alone_still_starts_the_fallback(said, failing_git, tmp_path):
+    failing_git("full", said)
+    target = str(tmp_path / "clone")
+
+    assert gm.GitRepositoryManager(LOG)._clone_repository(_source_repo(tmp_path), target) == target
+
+
 # --- update (fetch, pull) and push: killable and bounded ---------------------------------------
 
 def _repo_with_origin(tmp_path, url):
