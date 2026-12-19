@@ -62,9 +62,12 @@ def git_reason(stderr, returncode=None) -> str:
     return last or "git gave no reason"
 
 
-# How a shell reports a signal-9 death: the word by itself, not inside a repo or dir name.
-_KILLED_WORD = re.compile(r"(?:^|\s)Killed(?:\s|$)")
-_INDEX_PACK_DIED = ("index-pack died of signal", "index-pack failed", "invalid index-pack output")
+# How a shell reports a signal-9 death ("Killed", "Killed: 9" on macOS): the word by itself, not
+# inside a repo or dir name.
+_KILLED_WORD = re.compile(r"(?:^|\s)Killed(?:[\s.:]|$)")
+# git's own lines, from their start: a URL that holds these words is quoted later in its line.
+_INDEX_PACK_DIED = ("error: index-pack died of signal", "fatal: index-pack failed",
+                    "fatal: fetch-pack: invalid index-pack output")
 
 
 def _index_pack_died(returncode, stderr) -> bool:
@@ -72,8 +75,7 @@ def _index_pack_died(returncode, stderr) -> bool:
     exits 128 and its only fatal/error lines say that index-pack died. An out-of-memory kill of the
     child looks like this; so does any other signal, so this is not proof of a memory kill."""
     reasons = [line for line in (stderr or "").splitlines() if line.startswith(("fatal:", "error:"))]
-    return returncode == 128 and bool(reasons) and all(
-        any(said in line for said in _INDEX_PACK_DIED) for line in reasons)
+    return returncode == 128 and bool(reasons) and all(line.startswith(_INDEX_PACK_DIED) for line in reasons)
 
 
 def _smaller_clone_may_help(returncode, stderr) -> bool:
