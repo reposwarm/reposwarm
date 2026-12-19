@@ -62,6 +62,8 @@ def git_reason(stderr, returncode=None) -> str:
     return last or "git gave no reason"
 
 
+# How a shell reports a signal-9 death: the word by itself, not inside a repo or dir name.
+_KILLED_WORD = re.compile(r"(?:^|\s)Killed(?:\s|$)")
 _INDEX_PACK_DIED = ("index-pack died of signal", "index-pack failed", "invalid index-pack output")
 
 
@@ -76,8 +78,9 @@ def _index_pack_died(returncode, stderr) -> bool:
 
 def _smaller_clone_may_help(returncode, stderr) -> bool:
     """A failed clone that is worth trying again with less history: git was killed by signal 9 (an
-    out-of-memory kill), its index-pack child died, or its output says "Killed"."""
-    return returncode == -9 or _index_pack_died(returncode, stderr) or "Killed" in (stderr or "")
+    out-of-memory kill), its index-pack child died, or its output has the word "Killed" standing
+    alone (git's "Cloning into '<dir>'..." line and its quoted URLs may hold it in a name)."""
+    return returncode == -9 or _index_pack_died(returncode, stderr) or bool(_KILLED_WORD.search(stderr or ""))
 
 
 class GitRepositoryManager:
