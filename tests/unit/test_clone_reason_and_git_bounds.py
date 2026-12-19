@@ -379,6 +379,18 @@ def test_a_repo_named_killed_that_fails_once_is_cloned_once(tmp_path, monkeypatc
     assert text.startswith(f"{PREFIX}: fatal: ") and "hallow" not in text and "inimal" not in text
 
 
+@pytest.mark.parametrize("name", ["index-pack failed", "invalid index-pack output"])
+def test_a_repo_named_like_gits_index_pack_text_that_fails_once_is_cloned_once(name, refusing, tmp_path, monkeypatch):
+    """git quotes the URL in its one fatal line; the name in it is not git's own index-pack line."""
+    calls = _count_git(monkeypatch)
+    url = f"http://127.0.0.1:{refusing.port}/o/{name}-nope"
+
+    text = _err(lambda: gm.GitRepositoryManager(LOG)._clone_repository(url, str(tmp_path / "c")))
+
+    assert name in text and len(calls) == 1
+    assert text.startswith(f"{PREFIX}: ") and "hallow" not in text and "inimal" not in text
+
+
 def test_a_failed_shallow_clone_of_a_repo_named_killed_is_not_tried_again(tmp_path, oom_git, monkeypatch):
     oom_git("full")  # the full clone is killed, so the shallow clone runs and fails by itself
     calls = _count_git(monkeypatch)
@@ -390,7 +402,9 @@ def test_a_failed_shallow_clone_of_a_repo_named_killed_is_not_tried_again(tmp_pa
     assert text.startswith(f"{PREFIX} even with shallow clone: Shallow clone failed: fatal: ") and "inimal" not in text
 
 
-@pytest.mark.parametrize("said", ["Killed", "remote: Killed", "bash: line 1: 4242 Killed    git-upload-pack 'o/r.git'"])
+@pytest.mark.parametrize("said", ["Killed", "remote: Killed", "bash: line 1: 4242 Killed    git-upload-pack 'o/r.git'",
+                                  "bash: line 1: 77 Killed: 9   git-upload-pack 'o/r.git'",  # bash on macOS
+                                  "remote: Killed."])
 def test_the_word_killed_standing_alone_still_starts_the_fallback(said, failing_git, tmp_path):
     failing_git("full", said)
     target = str(tmp_path / "clone")
