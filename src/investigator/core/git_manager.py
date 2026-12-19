@@ -62,6 +62,24 @@ def git_reason(stderr, returncode=None) -> str:
     return last or "git gave no reason"
 
 
+_INDEX_PACK_DIED = ("index-pack died of signal", "index-pack failed", "invalid index-pack output")
+
+
+def _index_pack_died(returncode, stderr) -> bool:
+    """git's index-pack child (it holds the pack in memory) died and gave no reason of its own: git
+    exits 128 and its only fatal/error lines say that index-pack died. An out-of-memory kill of the
+    child looks like this; so does any other signal, so this is not proof of a memory kill."""
+    reasons = [line for line in (stderr or "").splitlines() if line.startswith(("fatal:", "error:"))]
+    return returncode == 128 and bool(reasons) and all(
+        any(said in line for said in _INDEX_PACK_DIED) for line in reasons)
+
+
+def _smaller_clone_may_help(returncode, stderr) -> bool:
+    """A failed clone that is worth trying again with less history: git was killed by signal 9 (an
+    out-of-memory kill), its index-pack child died, or its output says "Killed"."""
+    return returncode == -9 or _index_pack_died(returncode, stderr) or "Killed" in (stderr or "")
+
+
 class GitRepositoryManager:
     """Handles Git repository operations."""
 
@@ -400,8 +418,8 @@ class GitRepositoryManager:
             reason = self.clone_failure(e.stderr, repo_location, e.returncode, target_dir)
             self.logger.error(f"Git clone failed: {reason}")
 
-            # A resource issue: git killed (an OOM kill is -9)
-            if e.returncode == -9 or "Killed" in (e.stderr or ""):
+            # A resource issue: git killed (an OOM kill is -9), or its index-pack child died
+            if _smaller_clone_may_help(e.returncode, e.stderr):
                 self.logger.warning("Detected potential resource issue, attempting shallow clone")
                 if os.path.exists(target_dir):
                     shutil.rmtree(target_dir, ignore_errors=True)
@@ -458,8 +476,8 @@ class GitRepositoryManager:
             return target_dir
             
         except subprocess.CalledProcessError as e:
-            if e.returncode == -9 or "Killed" in e.stderr:
-                self.logger.error("Even shallow clone was killed - severe resource constraints")
+            if _smaller_clone_may_help(e.returncode, e.stderr):
+                self.logger.error("Even shallow clone was killed or its index-pack died - severe resource constraints")
                 return self._minimal_clone_fallback(repo_location, target_dir)
             
             raise Exception(f"Shallow clone failed: {self.clone_failure(e.stderr, repo_location, e.returncode, target_dir)}") from None
