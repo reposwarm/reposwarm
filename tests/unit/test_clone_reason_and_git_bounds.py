@@ -367,6 +367,37 @@ def test_a_plain_clone_failure_is_not_tried_again(said, failing_git, tmp_path, m
     assert text.startswith(f"{PREFIX}: ") and "hallow" not in text and "inimal" not in text
 
 
+# --- "Killed" in a repo's name is not a kill (AUD-CORE-15) ---------------------------------------
+
+def test_a_repo_named_killed_that_fails_once_is_cloned_once(tmp_path, monkeypatch):
+    calls = _count_git(monkeypatch)
+    url, target = f"file://{tmp_path}/none/KilledBuildsTracker", str(tmp_path / "KilledBuildsTracker_1a2b3c4d")
+
+    text = _err(lambda: gm.GitRepositoryManager(LOG)._clone_repository(url, target))
+
+    assert len(calls) == 1
+    assert text.startswith(f"{PREFIX}: fatal: ") and "hallow" not in text and "inimal" not in text
+
+
+def test_a_failed_shallow_clone_of_a_repo_named_killed_is_not_tried_again(tmp_path, oom_git, monkeypatch):
+    oom_git("full")  # the full clone is killed, so the shallow clone runs and fails by itself
+    calls = _count_git(monkeypatch)
+    url, target = f"file://{tmp_path}/none/KilledBuildsTracker", str(tmp_path / "KilledBuildsTracker_1a2b3c4d")
+
+    text = _err(lambda: gm.GitRepositoryManager(LOG)._clone_repository(url, target))
+
+    assert len(calls) == 2
+    assert text.startswith(f"{PREFIX} even with shallow clone: Shallow clone failed: fatal: ") and "inimal" not in text
+
+
+@pytest.mark.parametrize("said", ["Killed", "remote: Killed", "bash: line 1: 4242 Killed    git-upload-pack 'o/r.git'"])
+def test_the_word_killed_standing_alone_still_starts_the_fallback(said, failing_git, tmp_path):
+    failing_git("full", said)
+    target = str(tmp_path / "clone")
+
+    assert gm.GitRepositoryManager(LOG)._clone_repository(_source_repo(tmp_path), target) == target
+
+
 # --- update (fetch, pull) and push: killable and bounded ---------------------------------------
 
 def _repo_with_origin(tmp_path, url):
