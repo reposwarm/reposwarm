@@ -293,7 +293,11 @@ def test_a_killed_minimal_clone_names_the_kill_not_a_command_line(tmp_path, oom_
 # --- which failures start the low-memory fallback clones (AUD-CORE-14) ---------------------------
 
 INDEX_PACK_DIED = ["fatal: fetch-pack: invalid index-pack output",  # git 2.50, also after an out-of-memory kill
-                   "error: index-pack died of signal 9\nfatal: index-pack failed"]
+                   "error: index-pack died of signal 9\nfatal: index-pack failed",
+                   # A v0/v1 http server and a pack under 100 objects: git unpacks with unpack-objects.
+                   "error: unpack-objects died of signal 9\nfatal: unpack-objects failed",
+                   # The same child in a --depth clone: git names it by its first argument.
+                   "error: --shallow-file died of signal 9\nfatal: unpack-objects failed"]
 PLAIN_FAILURES = [
     "fatal: repository 'https://h/o/r.git/' not found",
     "remote: Repository not found.\nfatal: Authentication failed for 'https://h/o/r.git/'",
@@ -302,6 +306,10 @@ PLAIN_FAILURES = [
     # index-pack ended for a reason git gives: not a silent death.
     "error: RPC failed; curl 18 transfer closed\nfatal: early EOF\nfatal: fetch-pack: invalid index-pack output",
     "fatal: write error: No space left on device\nfatal: fetch-pack: invalid index-pack output",
+    # unpack-objects ended for a reason git gives: not a silent death.
+    "error: inflate returned -3\nfatal: unpack-objects failed",
+    "fatal: early EOF\nfatal: unpack-objects failed",
+    "fatal: unable to write loose object file: No space left on device\nfatal: unpack-objects failed",
 ]
 
 
