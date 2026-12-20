@@ -66,22 +66,26 @@ def git_reason(stderr, returncode=None) -> str:
 # inside a repo or dir name.
 _KILLED_WORD = re.compile(r"(?:^|\s)Killed(?:[\s.:]|$)")
 # git's own lines, from their start: a URL that holds these words is quoted later in its line.
+# unpack-objects takes index-pack's place for a small pack from a v0/v1 server; in a --depth clone
+# git names that child by its first argument, "--shallow-file".
 _INDEX_PACK_DIED = ("error: index-pack died of signal", "fatal: index-pack failed",
-                    "fatal: fetch-pack: invalid index-pack output")
+                    "fatal: fetch-pack: invalid index-pack output",
+                    "error: unpack-objects died of signal", "error: --shallow-file died of signal",
+                    "fatal: unpack-objects failed")
 
 
 def _index_pack_died(returncode, stderr) -> bool:
-    """git's index-pack child (it holds the pack in memory) died and gave no reason of its own: git
-    exits 128 and its only fatal/error lines say that index-pack died. An out-of-memory kill of the
-    child looks like this; so does any other signal, so this is not proof of a memory kill."""
+    """git's index-pack or unpack-objects child (it takes in the pack) died and gave no reason of
+    its own: git exits 128 and its only fatal/error lines say that this child died. An out-of-memory
+    kill of the child looks like this; so does any other signal, so this is not proof of a memory kill."""
     reasons = [line for line in (stderr or "").splitlines() if line.startswith(("fatal:", "error:"))]
     return returncode == 128 and bool(reasons) and all(line.startswith(_INDEX_PACK_DIED) for line in reasons)
 
 
 def _smaller_clone_may_help(returncode, stderr) -> bool:
     """A failed clone that is worth trying again with less history: git was killed by signal 9 (an
-    out-of-memory kill), its index-pack child died, or its output has the word "Killed" standing
-    alone (git's "Cloning into '<dir>'..." line and its quoted URLs may hold it in a name)."""
+    out-of-memory kill), its index-pack or unpack-objects child died, or its output has the word
+    "Killed" standing alone (git's "Cloning into '<dir>'..." line and its quoted URLs may hold it in a name)."""
     return returncode == -9 or _index_pack_died(returncode, stderr) or bool(_KILLED_WORD.search(stderr or ""))
 
 
