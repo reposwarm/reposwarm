@@ -114,8 +114,22 @@ _BEDROCK_ARN = re.compile(
 # on 2026-12-15 in 17 commercial regions. Region -> {prefix: the models with a
 # profile of that prefix there}, `global.` left out (see BEDROCK_GLOBAL_MODELS).
 # US regions are not listed: there the `us.` IDs above are used as before.
+# The last block was read on 2026-12-24 from each model's card in the Bedrock User
+# Guide (docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html), not live.
+# Two profiles in the first block are newer than its list and come from the same
+# cards and from AWS's announcements, all read on 2026-12-24:
+# - eu. Fable 5.2, posted Dec 23, 2026: "now available on Amazon Bedrock with Europe
+#   (EU) geographic cross-Region inference"; card: "Geo: EU ... Geo inference ID:
+#   eu.anthropic.claude-fable-5-2", from all eight EU regions below.
+#   https://aws.amazon.com/about-aws/whats-new/2026/12/claude-fable-mythos-bedrock-eu/
+# - in. Haiku 5.5, posted Dec 15, 2026: "through India geographic cross-Region
+#   inference in the Asia Pacific (Mumbai) and Asia Pacific (Hyderabad) Regions";
+#   card: "Geo: India ... Geo inference ID: in.anthropic.claude-haiku-5-5".
+#   https://aws.amazon.com/about-aws/whats-new/2026/12/bedrock-claude-haiku-india-cris/
+# Copies to change with it: reposwarm-api src/utils/bedrock-region.ts, reposwarm-askbox src/models.py.
 # shortcut: a static list; re-read it when a model or region is added.
 _EU_MODELS = frozenset({
+    "anthropic.claude-fable-5-2",
     "anthropic.claude-opus-5-5", "anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5",
     "anthropic.claude-opus-5", "anthropic.claude-sonnet-5", "anthropic.claude-opus-4-8",
     "anthropic.claude-opus-4-7", "anthropic.claude-opus-4-6-v1", "anthropic.claude-sonnet-4-6",
@@ -127,8 +141,11 @@ _JP_MODELS = frozenset({
     "anthropic.claude-opus-4-8", "anthropic.claude-opus-4-7", "anthropic.claude-sonnet-4-6",
     "anthropic.claude-haiku-4-5-20251001-v1:0", "anthropic.claude-sonnet-4-5-20250929-v1:0",
 })
-_AU_MODELS = _EU_MODELS - {"anthropic.claude-opus-4-5-20251101-v1:0"}
+_AU_MODELS = _EU_MODELS - {"anthropic.claude-fable-5-2", "anthropic.claude-opus-4-5-20251101-v1:0"}
 _OPUS_4_1 = "anthropic.claude-opus-4-1-20250805-v1:0"
+_CA_MODELS = frozenset({"anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5"})
+_IN_MODELS = frozenset({"anthropic.claude-haiku-5-5", "anthropic.claude-opus-5", "anthropic.claude-sonnet-5",
+                        "anthropic.claude-haiku-4-5-20251001-v1:0"})
 BEDROCK_REGION_PROFILES = {
     "eu-west-1": {"eu": _EU_MODELS},
     "eu-west-2": {"eu": _EU_MODELS},
@@ -139,14 +156,27 @@ BEDROCK_REGION_PROFILES = {
     "ap-northeast-3": {"jp": _JP_MODELS},
     "ap-southeast-2": {"au": _AU_MODELS},
     "ca-central-1": {"us": BEDROCK_MODELS - {_OPUS_4_1},
-                     "ca": frozenset({"anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5"})},
-    "ap-south-1": {"in": frozenset({"anthropic.claude-opus-5", "anthropic.claude-sonnet-5",
-                                    "anthropic.claude-haiku-4-5-20251001-v1:0"})},
+                     "ca": _CA_MODELS},
+    "ap-south-1": {"in": _IN_MODELS},
     "ap-northeast-2": {},
     "ap-southeast-1": {},
     "sa-east-1": {},
+    # From the model cards:
+    "eu-central-2": {"eu": _EU_MODELS},
+    "eu-south-1": {"eu": _EU_MODELS},
+    "eu-south-2": {"eu": _EU_MODELS},
+    "ap-southeast-4": {"au": _AU_MODELS},
+    "ap-southeast-6": {"au": frozenset({
+        "anthropic.claude-opus-4-6-v1", "anthropic.claude-sonnet-4-6",
+        "anthropic.claude-haiku-4-5-20251001-v1:0", "anthropic.claude-sonnet-4-5-20250929-v1:0"})},
+    "ap-south-2": {"in": _IN_MODELS},
+    # us. is left out for the two models that have ca., so their text stays in Canada.
+    "ca-west-1": {"ca": _CA_MODELS,
+                  "us": BEDROCK_MODELS - _CA_MODELS - {
+                      _OPUS_4_1, "anthropic.claude-haiku-4-5-20251001-v1:0",
+                      "anthropic.claude-opus-4-5-20251101-v1:0", "anthropic.claude-sonnet-4-5-20250929-v1:0"}},
 }
-# `global.` profiles: the same list in all 17 regions, every model we map but Opus 4.1.
+# `global.` profiles: the same list in all 17 regions and in the cards, every model we map but Opus 4.1.
 BEDROCK_GLOBAL_MODELS = BEDROCK_MODELS - {_OPUS_4_1}
 
 # (given, used, region) already logged in this process (log once each).
@@ -166,8 +196,8 @@ def _profile_for_region(model_name: str, bedrock_id: str, region) -> str:
     """Return a `us.` Bedrock ID as a profile for the same model that exists in `region`.
 
     Two rules:
-    1. Never change what works: the `us.` ID is kept where that `us.` profile
-       exists (US regions, ca-central-1). US regions (including GovCloud),
+    1. Never change what works: the `us.` ID is kept where the table lists `us.`
+       (ca-central-1, most models in ca-west-1). US regions (including GovCloud),
        China, ISO, EUSC and an empty region keep it as before.
     2. Never widen routing silently: `global.` is used only when no narrower
        profile for the model exists in the region. Picking `global.`, or
@@ -191,7 +221,7 @@ def _profile_for_region(model_name: str, bedrock_id: str, region) -> str:
     if "us" in narrower:
         return bedrock_id
     if narrower:
-        resolved, why = f"{narrower[0]}.{model}", f"{bedrock_id!r} does not exist there"
+        resolved, why = f"{narrower[0]}.{model}", "the region's own profile for this model"
     elif model in BEDROCK_GLOBAL_MODELS:
         resolved = f"global.{model}"
         why = ("no narrower profile for this model there" if profiles is not None

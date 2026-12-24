@@ -4,6 +4,9 @@ worker's region (CORE-8).
 OBSERVED below is written from `aws bedrock list-inference-profiles
 --type-equals SYSTEM_DEFINED --region <r>` (2026-12-15), independently of
 the table in src/model_ids.py, so a wrong rule there fails these tests.
+DOCUMENTED does the same for the regions read from the Bedrock model cards.
+Two profiles are newer than that list and come from the cards too: eu. Fable 5.2
+and in. Haiku 5.5.
 """
 
 import os
@@ -32,13 +35,14 @@ ALIASES = {"claude-sonnet-4-6": "claude-sonnet-4-6-20260120", "claude-opus-4-6":
 
 ALL6 = set(TABLE.values())
 _US = {m: {"us", "global"} for m in ALL6}
-_EU = {m: {"global"} | ({"eu"} if m != "anthropic.claude-fable-5-2" else set()) for m in ALL6}
+_EU = {m: {"eu", "global"} for m in ALL6}
 _AU = {m: {"global"} | ({"au"} if m != "anthropic.claude-fable-5-2" else set()) for m in ALL6}
 _JP_HAS = {"anthropic.claude-sonnet-5-5", "anthropic.claude-opus-5-5",
            "anthropic.claude-haiku-5-5", "anthropic.claude-sonnet-4-6"}
 _JP = {m: {"global"} | ({"jp"} if m in _JP_HAS else set()) for m in ALL6}
 _CA = {m: {"us", "global"} | ({"ca"} if m in {"anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5"} else set())
        for m in ALL6}
+_IN = {m: {"global"} | ({"in"} if m == "anthropic.claude-haiku-5-5" else set()) for m in ALL6}
 _GLOBAL_ONLY = {m: {"global"} for m in ALL6}
 
 # region -> (own geo prefix, table model -> prefixes that exist there)
@@ -49,7 +53,7 @@ OBSERVED = {
     "eu-central-1": ("eu", _EU), "eu-north-1": ("eu", _EU),
     "ap-southeast-2": ("au", _AU),
     "ap-northeast-1": ("jp", _JP), "ap-northeast-3": ("jp", _JP),
-    "ap-south-1": ("in", _GLOBAL_ONLY),  # in. exists, but for none of the table models
+    "ap-south-1": ("in", _IN),
     "ap-northeast-2": (None, _GLOBAL_ONLY), "ap-southeast-1": (None, _GLOBAL_ONLY),
     "sa-east-1": (None, _GLOBAL_ONLY),
 }
@@ -96,6 +100,40 @@ def test_global_is_never_chosen_while_a_narrower_profile_is_recorded(region, pla
             assert not resolved.startswith("global."), f"{given} widened to global. in {region}"
 
 
+# Regions read from the model cards in the Bedrock User Guide (2026-12-24):
+# region -> {prefix: the plain IDs that get it}; every other model gets global.
+_NEW_EU = {"eu": {
+    "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-opus-5",
+    "claude-sonnet-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6",
+    "claude-haiku-4-5", "claude-haiku-4-5-20251001", "claude-opus-4-5", "claude-opus-4-5-20251101",
+    "claude-sonnet-4-5-20250929"}}
+DOCUMENTED = {
+    "eu-central-2": _NEW_EU, "eu-south-1": _NEW_EU, "eu-south-2": _NEW_EU,
+    "ap-southeast-4": {"au": {
+        "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5", "claude-sonnet-5",
+        "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5",
+        "claude-haiku-4-5-20251001", "claude-sonnet-4-5-20250929"}},
+    "ap-southeast-6": {"au": {
+        "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5", "claude-haiku-4-5-20251001",
+        "claude-sonnet-4-5-20250929"}},
+    "ap-south-2": {"in": {
+        "claude-haiku-5-5", "claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5", "claude-haiku-4-5-20251001"}},
+    "ca-west-1": {"ca": {"claude-sonnet-5-5", "claude-haiku-5-5"},
+                  "us": {"claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-opus-5-5",
+                         "claude-opus-5", "claude-sonnet-5", "claude-opus-4-8", "claude-opus-4-7",
+                         "claude-opus-4-6", "claude-sonnet-4-6"}},
+}
+
+
+@pytest.mark.parametrize("region", sorted(DOCUMENTED))
+@pytest.mark.parametrize("plain", sorted(set(BEDROCK_MODEL_IDS) - {"claude-opus-4-1-20250805"}))
+def test_documented_region_uses_its_own_area_before_global(region, plain):
+    us_id = BEDROCK_MODEL_IDS[plain]
+    prefix = next((p for p, plains in DOCUMENTED[region].items() if plain in plains), "global")
+    for given in (plain, us_id):
+        assert resolve_model_id(given, True, region=region) == f"{prefix}.{us_id.split('.', 1)[1]}"
+
+
 @pytest.mark.parametrize("plain", sorted(BEDROCK_MODEL_IDS))
 def test_ca_central_1_equals_main_for_every_mapped_model(plain):
     for given in (plain, BEDROCK_MODEL_IDS[plain]):
@@ -113,7 +151,7 @@ def fresh_log():
 
 @pytest.mark.parametrize("given,region,expect_log", [
     ("us.anthropic.claude-sonnet-5-5", "eu-west-1", True),    # explicit us. rewritten
-    ("claude-fable-5-2", "eu-west-1", True),                  # global. chosen
+    ("claude-fable-5-1", "eu-west-1", True),                  # global. chosen
     ("claude-sonnet-5-5", "me-central-1", True),              # global. chosen (unlisted region)
     ("claude-sonnet-5-5", "eu-west-1", False),                # plain -> eu.: no widening
     ("us.anthropic.claude-opus-5-5", "ca-central-1", False),  # unchanged
@@ -177,6 +215,17 @@ def test_model_with_no_profile_in_region_fails_naming_model_and_region():
     with pytest.raises(ValueError) as err:
         resolve_model_id("claude-opus-4-1-20250805", True, region="eu-west-1")
     assert "claude-opus-4-1-20250805" in str(err.value) and "eu-west-1" in str(err.value)
+
+
+def test_opus_4_1_has_no_profile_in_calgary():
+    with pytest.raises(ValueError, match="ca-west-1"):
+        resolve_model_id("claude-opus-4-1-20250805", True, region="ca-west-1")
+
+
+def test_calgary_log_does_not_say_the_us_profile_is_missing(fresh_log, caplog):
+    with caplog.at_level("WARNING", logger="model_ids"):
+        resolve_model_id("us.anthropic.claude-haiku-5-5", True, region="ca-west-1")
+    assert "ca.anthropic.claude-haiku-5-5" in caplog.text and "does not exist" not in caplog.text
 
 
 def test_claude_api_and_proxy_ignore_the_region():
