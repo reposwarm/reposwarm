@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import time
+import urllib.request
 from urllib.parse import urlparse, urlunparse
 from .utils import Utils
 from utils.git_process import _GitGroups, _run_git
@@ -87,6 +88,17 @@ def _smaller_clone_may_help(returncode, stderr) -> bool:
     out-of-memory kill), its index-pack or unpack-objects child died, or its output has the word
     "Killed" standing alone (git's "Cloning into '<dir>'..." line and its quoted URLs may hold it in a name)."""
     return returncode == -9 or _index_pack_died(returncode, stderr) or bool(_KILLED_WORD.search(stderr or ""))
+
+
+class _SameServerRedirects(urllib.request.HTTPRedirectHandler):
+    """urllib sends a request's token along on a redirect: follow one on the same https server only."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        asked, new = urlparse(req.full_url), urlparse(newurl)  # not req.host: behind a proxy that is the proxy
+        if (new.scheme, new.netloc.lower()) != ('https', asked.netloc.lower()):
+            raise ValueError(f"{asked.hostname} redirects to another server ({new.scheme}://{new.hostname}), "
+                             "which does not get the token")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class GitRepositoryManager:
@@ -864,19 +876,17 @@ class GitRepositoryManager:
                 "error": str(e)
             }
 
-    def list_gitlab_repositories(self, token: str = None, base_url: str = "https://gitlab.com") -> dict:
+    def list_gitlab_repositories(self, token: str = None) -> dict:
         """
-        List all GitLab repositories accessible by the token.
+        List all GitLab repositories accessible by the token, from GITLAB_HOST when it is set, else gitlab.com.
 
         Args:
             token: GitLab personal access token (defaults to GITLAB_TOKEN env var)
-            base_url: GitLab instance base URL (defaults to https://gitlab.com)
 
         Returns:
             Dictionary with status and list of repositories
         """
         try:
-            import urllib.request
             import json as json_module
 
             gitlab_token = token or self.gitlab_token
@@ -887,8 +897,20 @@ class GitRepositoryManager:
                     "error": "No token"
                 }
 
+            host = self.gitlab_host or 'gitlab.com'
+            base_url = f"https://{host}"
+            # A plain host name, and the same host rule as for a clone. The value is not shown: it may hold a password.
+            if not (_HOST_RE.match(host) and self._is_gitlab_url(base_url)):
+                return {
+                    "status": "error",
+                    "message": "GITLAB_HOST must be only the GitLab server's host name, for example gitlab.example.com "
+                               "(no https://, port or path). No request was sent.",
+                    "error": "Bad GITLAB_HOST"
+                }
+
             self.logger.info(f"Listing GitLab repositories from {base_url}")
 
+            opener = urllib.request.build_opener(_SameServerRedirects)
             repositories = []
             page = 1
 
@@ -897,7 +919,7 @@ class GitRepositoryManager:
                 req = urllib.request.Request(api_url)
                 req.add_header('PRIVATE-TOKEN', gitlab_token)
 
-                with urllib.request.urlopen(req) as response:
+                with opener.open(req) as response:
                     data = json_module.loads(response.read().decode('utf-8'))
 
                 if not data:
@@ -930,7 +952,7 @@ class GitRepositoryManager:
 
     def list_bitbucket_repositories(self, username: str = None, app_password: str = None, workspace: str = None) -> dict:
         """
-        List all Bitbucket repositories in the specified workspace.
+        List all Bitbucket repositories in the specified workspace. bitbucket.org only: Bitbucket Server has another API.
 
         Args:
             username: Bitbucket username (defaults to BITBUCKET_USERNAME env var)
@@ -944,6 +966,14 @@ class GitRepositoryManager:
             import urllib.request
             import json as json_module
             import base64
+
+            if self.bitbucket_host not in (None, 'bitbucket.org'):
+                return {
+                    "status": "error",
+                    "message": "BITBUCKET_HOST is not bitbucket.org, and only bitbucket.org can be listed. Add the "
+                               "repositories of an own server to prompts/repos.json by hand. No request was sent.",
+                    "error": "Bitbucket Server not supported"
+                }
 
             bb_username = username or self.bitbucket_username
             bb_app_password = app_password or self.bitbucket_app_password
