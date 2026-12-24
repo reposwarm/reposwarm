@@ -118,6 +118,7 @@ _BEDROCK_ARN = re.compile(
 # Guide (docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html), not live.
 # The cards also list eu. Fable 5.2 and in. Haiku 5.5 for regions of the first block;
 # the live list of 2026-12-15 did not have them, so they are left out there.
+# Copies to change with it: reposwarm-api src/utils/bedrock-region.ts, reposwarm-askbox src/models.py.
 # shortcut: a static list; re-read it when a model or region is added.
 _EU_MODELS = frozenset({
     "anthropic.claude-opus-5-5", "anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5",
