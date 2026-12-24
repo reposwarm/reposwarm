@@ -18,17 +18,22 @@ from temporalio.testing import ActivityEnvironment
 
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 
-from activities.dynamodb_health_check_activity import cleanup_old_health_checks  # noqa: E402
-from activities.investigate_activities import cache_dependencies_activity  # noqa: E402
+from activities.dynamodb_health_check_activity import check_dynamodb_health, cleanup_old_health_checks  # noqa: E402
+from activities.investigate_activities import (  # noqa: E402
+    cache_dependencies_activity, retrieve_all_results_activity, save_prompt_context_activity)
 from utils import dynamodb_client  # noqa: E402
 
 TABLE_THREADS = 8
 HANG = 2  # seconds a hung request lasts at most, so a failing test ends
 
 
+PROMPT_CONTEXT = {"repo_name": "r", "step_name": "hl_overview"}
 ACTIVITIES = {
     "cache_dependencies_activity": (cache_dependencies_activity, "r", {"d": "x"}),
     "cleanup_old_health_checks": (cleanup_old_health_checks,),
+    "check_dynamodb_health": (check_dynamodb_health,),
+    "retrieve_all_results_activity": (retrieve_all_results_activity, {"repo_name": "r", "step_results": {"a": "k"}}),
+    "save_prompt_context_activity": (save_prompt_context_activity, PROMPT_CONTEXT, "prompt", "tree"),
 }
 each_activity = pytest.mark.parametrize("name", ACTIVITIES)
 
@@ -40,6 +45,11 @@ def table(monkeypatch):
     monkeypatch.setenv("DYNAMODB_TABLE_NAME", "t")
     monkeypatch.setenv("PROMPT_CONTEXT_STORAGE", "dynamodb")
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    for name in ("SKIP_DYNAMODB_CHECK", "LOCAL_TESTING"):  # the health check then uses the table
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ECS_CONTAINER_METADATA_URI", "x")
+    monkeypatch.setenv("AWS_EXECUTION_ENV", "x")
+    monkeypatch.setenv("TEMPORAL_SERVER_URL", "temporal.example:7233")
     monkeypatch.setattr(dynamodb_client, "_dynamodb_client", None)
     with mock_aws():
         boto3.client("dynamodb", region_name="us-east-1").create_table(
@@ -103,6 +113,14 @@ async def test_many_saves_at_once_keep_their_own_data(table):
     assert [table.get_analysis_result(s["deps_reference_key"]) for s in saved] == [f'{{"n": {n}}}' for n in range(40)]
 
 
+async def test_many_prompts_saved_at_once_keep_their_own_text(table):
+    before_each_request(table, lambda: time.sleep(0.02))
+    saved = await asyncio.gather(*[
+        ActivityEnvironment().run(save_prompt_context_activity, PROMPT_CONTEXT, f"prompt {n}", "tree") for n in range(40)])
+    assert [table.get_temporary_analysis_data(s["context"]["data_reference_key"])["prompt_content"] for s in saved] == \
+        [f"prompt {n}" for n in range(40)]
+
+
 async def test_a_table_thread_knows_its_activity():
     """activity.logger reads this too."""
     async def activity_id_in_the_thread():
@@ -155,6 +173,23 @@ async def test_a_late_dependencies_write_has_its_own_key(table, first_request_ha
     first_request_hangs.set()
     await rows_landed(table, 2)
     assert table.get_analysis_result(saved["deps_reference_key"]) == '{"d": "new"}'
+
+
+async def test_a_late_prompt_write_has_its_own_key(table, first_request_hangs):
+    await attempt_that_times_out(save_prompt_context_activity, PROMPT_CONTEXT, "old", "tree")
+    saved = await ActivityEnvironment().run(save_prompt_context_activity, PROMPT_CONTEXT, "new", "tree")
+    first_request_hangs.set()
+    await rows_landed(table, 2)
+    assert table.get_temporary_analysis_data(saved["context"]["data_reference_key"])["prompt_content"] == "new"
+
+
+async def test_a_late_health_check_removes_its_own_row_only(table, first_request_hangs):
+    await attempt_that_times_out(check_dynamodb_health)
+    table.save_investigation_metadata("r", "https://github.com/o/r", "a" * 40, "main")
+    assert (await run("check_dynamodb_health"))["status"] == "healthy"
+    first_request_hangs.set()
+    await asyncio.sleep(0.5)
+    assert [row["repository_name"] for row in table.table.scan()["Items"]] == ["r"]
 
 
 async def test_a_save_still_waiting_for_a_thread_is_dropped_when_its_activity_ends(table):
