@@ -136,6 +136,8 @@ async def save_investigation_metadata(
         dynamodb_client = get_dynamodb_client()
         cache = InvestigationCache(dynamodb_client)
         
+        # On the event loop on purpose, not in a table thread: the row's sort key is the second in which
+        # it is made, so a save that timed out and writes late could become the newest row (AUD-CORE-19).
         # Save the investigation metadata
         activity.logger.info(f"💾 Calling cache.save_investigation_metadata...")
         result = cache.save_investigation_metadata(
