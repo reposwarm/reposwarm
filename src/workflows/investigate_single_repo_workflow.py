@@ -6,7 +6,8 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from pydantic import ValidationError
 from temporalio import workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ActivityError, ApplicationError, TimeoutError, TimeoutType
+from temporalio.exceptions import (
+    ActivityError, ApplicationError, TimeoutError, TimeoutType, is_cancelled_exception)
 from datetime import timedelta, datetime
 from typing import Dict, Optional
 import logging
@@ -159,18 +160,24 @@ class InvestigateSingleRepoWorkflow:
         self._last_heartbeat = workflow.now()
         logger.info("Performing DynamoDB health check before starting investigation")
         
-        health_check_result = await workflow.execute_activity(
-            check_dynamodb_health,
-            args=[],
-            start_to_close_timeout=timedelta(seconds=120),  # Increased from 30s to allow for worker cold starts
-            retry_policy=RetryPolicy(
-                maximum_attempts=3,  # Fail after 3 attempts as requested
-                initial_interval=timedelta(seconds=10),  # 10 seconds apart as requested
-                maximum_interval=timedelta(seconds=10),   # Keep at 10 seconds to maintain consistent intervals
-                backoff_coefficient=1.0,  # No backoff to maintain 10 second intervals
-                non_retryable_error_types=["ImportError"]  # Don't retry import errors
-            ),
-        )
+        try:
+            health_check_result = await workflow.execute_activity(
+                check_dynamodb_health,
+                args=[],
+                start_to_close_timeout=timedelta(seconds=120),  # Increased from 30s to allow for worker cold starts
+                retry_policy=RetryPolicy(
+                    maximum_attempts=3,  # Fail after 3 attempts as requested
+                    initial_interval=timedelta(seconds=10),  # 10 seconds apart as requested
+                    maximum_interval=timedelta(seconds=10),   # Keep at 10 seconds to maintain consistent intervals
+                    backoff_coefficient=1.0,  # No backoff to maintain 10 second intervals
+                    non_retryable_error_types=["ImportError"]  # Don't retry import errors
+                ),
+            )
+        except ActivityError as e:
+            if is_cancelled_exception(e):
+                raise
+            # Without this the run ends with "Activity task failed", which names no cause.
+            raise _step_failed(f"DynamoDB health check failed: {e.cause}", "HealthCheckFailed") from e
         
         if health_check_result.get("status") != "healthy":
             error_msg = f"DynamoDB health check failed: {health_check_result.get('message', 'Unknown error')}"

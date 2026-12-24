@@ -27,7 +27,7 @@ async def check_dynamodb_health() -> Dict:
     4. We have delete permissions (DeleteItem)
     
     Returns:
-        Dict with health check results including status and any error messages
+        Dict with health check results. A table that fails raises, so that Temporal tries again.
     """
     activity.logger.info("Starting DynamoDB health check")
     
@@ -62,6 +62,12 @@ async def check_dynamodb_health() -> Dict:
             "test_key_used": "none"
         }
     
+    from utils.dynamodb_client import in_table_thread
+    return await in_table_thread(_check_dynamodb_table)
+
+
+def _check_dynamodb_table() -> Dict:
+    """The table calls of check_dynamodb_health. Each check has a row of its own, so a late one harms no other."""
     try:
         from utils.dynamodb_client import get_dynamodb_client
         
@@ -174,11 +180,7 @@ async def check_dynamodb_health() -> Dict:
         except:
             pass  # Ignore cleanup errors
         
-        return {
-            "status": "unhealthy",
-            "message": f"DynamoDB health check failed: {str(e)}",
-            "error_type": type(e).__name__
-        }
+        raise  # not an "unhealthy" answer: only an error starts the workflow's next attempt
 
 
 @activity.defn
