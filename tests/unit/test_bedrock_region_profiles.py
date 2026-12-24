@@ -214,6 +214,17 @@ def test_model_with_no_profile_in_region_fails_naming_model_and_region():
     assert "claude-opus-4-1-20250805" in str(err.value) and "eu-west-1" in str(err.value)
 
 
+def test_opus_4_1_has_no_profile_in_calgary():
+    with pytest.raises(ValueError, match="ca-west-1"):
+        resolve_model_id("claude-opus-4-1-20250805", True, region="ca-west-1")
+
+
+def test_calgary_log_does_not_say_the_us_profile_is_missing(fresh_log, caplog):
+    with caplog.at_level("WARNING", logger="model_ids"):
+        resolve_model_id("us.anthropic.claude-haiku-5-5", True, region="ca-west-1")
+    assert "ca.anthropic.claude-haiku-5-5" in caplog.text and "does not exist" not in caplog.text
+
+
 def test_claude_api_and_proxy_ignore_the_region():
     assert resolve_model_id("claude-sonnet-5-5", False, region="eu-west-1") == "claude-sonnet-5-5"
     with pytest.raises(ValueError, match="Bedrock ID"):
