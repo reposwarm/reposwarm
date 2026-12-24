@@ -7,7 +7,6 @@ import re
 import shutil
 import subprocess
 import time
-import urllib.request
 from urllib.parse import urlparse, urlunparse
 from .utils import Utils
 from utils.git_process import _GitGroups, _run_git
@@ -88,17 +87,6 @@ def _smaller_clone_may_help(returncode, stderr) -> bool:
     out-of-memory kill), its index-pack or unpack-objects child died, or its output has the word
     "Killed" standing alone (git's "Cloning into '<dir>'..." line and its quoted URLs may hold it in a name)."""
     return returncode == -9 or _index_pack_died(returncode, stderr) or bool(_KILLED_WORD.search(stderr or ""))
-
-
-class _SameServerRedirects(urllib.request.HTTPRedirectHandler):
-    """urllib sends a request's token along on a redirect: follow one on the same https server only."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        asked, new = urlparse(req.full_url), urlparse(newurl)  # not req.host: behind a proxy that is the proxy
-        if (new.scheme, new.netloc.lower()) != ('https', asked.netloc.lower()):
-            raise ValueError(f"{asked.hostname} redirects to another server ({new.scheme}://{new.hostname}), "
-                             "which does not get the token")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class GitRepositoryManager:
@@ -887,6 +875,7 @@ class GitRepositoryManager:
             Dictionary with status and list of repositories
         """
         try:
+            import urllib.request
             import json as json_module
 
             gitlab_token = token or self.gitlab_token
@@ -910,7 +899,18 @@ class GitRepositoryManager:
 
             self.logger.info(f"Listing GitLab repositories from {base_url}")
 
-            opener = urllib.request.build_opener(_SameServerRedirects)
+            # Not at module level: Temporal's workflow sandbox imports this file and refuses urllib.request there.
+            class SameServerRedirects(urllib.request.HTTPRedirectHandler):
+                """urllib sends the token along on a redirect: follow one on the same https server only."""
+
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    new = urlparse(newurl)
+                    if (new.scheme, new.netloc.lower()) != ('https', host):
+                        raise ValueError(f"{host} redirects to another server ({new.scheme}://{new.hostname}), "
+                                         "which does not get the token")
+                    return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+            opener = urllib.request.build_opener(SameServerRedirects)
             repositories = []
             page = 1
 
