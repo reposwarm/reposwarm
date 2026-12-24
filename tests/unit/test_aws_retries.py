@@ -9,9 +9,10 @@ import os
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
-from botocore.exceptions import ClientError, ConnectionClosedError
+from botocore.exceptions import ClientError, ConnectionClosedError, EndpointConnectionError
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'src'))
 
@@ -98,7 +99,7 @@ def aws(monkeypatch):
 def waits(monkeypatch):
     """The waits before each retry, in seconds; none is really waited. The random part is fixed at 0.7."""
     seconds_waited = []
-    monkeypatch.setattr("botocore.endpoint.time.sleep", seconds_waited.append)
+    monkeypatch.setattr("botocore.endpoint.time", SimpleNamespace(sleep=seconds_waited.append))
     monkeypatch.setattr("random.random", lambda: 0.7)
     return seconds_waited
 
@@ -140,6 +141,15 @@ def test_a_table_that_keeps_failing_is_tried_twice(aws, waits, failure):
     assert (aws.calls, waits) == (2, [0.7])
 
 
+def test_a_table_that_refuses_connections_is_tried_again_after_the_wait(aws, waits, monkeypatch):
+    monkeypatch.setenv("DYNAMODB_ENDPOINT", "http://127.0.0.1:1")  # nothing listens there
+
+    with pytest.raises(EndpointConnectionError):
+        DynamoDBClient("t").get_analysis_result("k")
+
+    assert waits == [0.7]
+
+
 def test_a_refused_request_is_not_tried_again(aws, waits):
     aws.failures, aws.status = 1000, 400
 
@@ -154,7 +164,7 @@ def test_a_refused_request_is_not_tried_again(aws, waits):
 @pytest.fixture
 def no_wait(monkeypatch):
     """Skip botocore's waits between tries (up to 15 s in all)."""
-    monkeypatch.setattr("botocore.endpoint.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("botocore.endpoint.time", SimpleNamespace(sleep=lambda seconds: None))
 
 
 def test_the_codecommit_list_is_tried_five_times(aws, no_wait):
