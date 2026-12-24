@@ -623,7 +623,7 @@ async def _read_registered_rows() -> list:
     # shortcut: on overrun the thread is not stopped; it ends after its current page (or
     # SSM/client set-up) returns, at the next deadline check, and until then a next read waits
     # for it (cycles are hours apart). Each call is bounded by dynamodb_client.BOTO_CONFIG
-    # (5 s connect, 15 s read per try, 2 tries).
+    # (5 s connect, 15 s read per try, 2 hung tries).
     job = asyncio.get_running_loop().run_in_executor(
         _REPOS_READ_EXECUTOR, lambda: get_dynamodb_client().list_registered_repos(deadline))
     job.add_done_callback(lambda j: j.cancelled() or j.exception())  # a late error is not "never retrieved"
