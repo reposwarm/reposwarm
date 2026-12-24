@@ -29,6 +29,10 @@ logger = logging.getLogger(__name__)
 # are retried by _outlast_short_outages. The activity's own Temporal retries come on top.
 BOTO_CONFIG = BotoConfig(connect_timeout=5, read_timeout=15, retries={"total_max_attempts": 2, "mode": "standard"})
 
+# For the other AWS calls (CodeCommit, STS): 5 tries with random waits of up to 1, 2, 4 and 8 s.
+# Set here because botocore's default changed from this to 3 tries, within 0.2 s for a 5xx answer.
+FIVE_TRIES_CONFIG = BotoConfig(retries={"total_max_attempts": 5, "mode": "legacy"})
+
 OUTAGE_RETRY_SECONDS = 2.0
 
 
