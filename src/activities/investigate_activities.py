@@ -1182,9 +1182,10 @@ async def save_prompt_context_activity(context_dict: dict,
         # Import here to avoid workflow sandbox issues
         sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         from utils.prompt_context import create_prompt_context_from_dict
+        from utils.dynamodb_client import in_table_thread
         
-        # Create PromptContext from dictionary using factory
-        context = create_prompt_context_from_dict(context_dict)
+        # Create PromptContext from dictionary using factory (this may make the table client, which calls SSM)
+        context = await in_table_thread(create_prompt_context_from_dict, context_dict)
         
         # Check if prompt needs dependencies and replace placeholder
         if deps_formatted_content:
@@ -1224,7 +1225,7 @@ async def save_prompt_context_activity(context_dict: dict,
             activity.logger.info("No file contents added (PROMPT_FILES_MAX_CHARS=0 or no readable files)")
 
         # Save the prompt data
-        data_key = context.save_prompt_data(prompt_content, repo_structure + files_section)
+        data_key = await in_table_thread(context.save_prompt_data, prompt_content, repo_structure + files_section)
         
         activity.logger.info(f"Successfully saved prompt data with key: {data_key}")
         
@@ -1256,13 +1257,14 @@ async def retrieve_all_results_activity(manager_dict: dict) -> dict:
         # Import here to avoid workflow sandbox issues
         sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         from utils.prompt_context import create_prompt_context_manager
+        from utils.dynamodb_client import in_table_thread
         
         # Create manager using factory and populate with step results
         manager = create_prompt_context_manager(manager_dict['repo_name'])
         manager.step_results = manager_dict.get('step_results', {})
         
         # Retrieve all results
-        results = manager.retrieve_all_results()
+        results = await in_table_thread(manager.retrieve_all_results)
         
         activity.logger.info(f"Successfully retrieved {len(results)} results")
         return {

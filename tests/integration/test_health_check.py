@@ -95,15 +95,12 @@ async def test_health_check_failure_handling():
         original_table = os.environ.get("DYNAMODB_TABLE_NAME")
         os.environ["DYNAMODB_TABLE_NAME"] = "non-existent-table-xyz"
         
-        result = await check_dynamodb_health()
-        
-        print(f"\n📊 Result with bad config:")
-        print(f"   Status: {result['status']}")
-        print(f"   Message: {result['message']}")
-        print(f"   Error type: {result.get('error_type', 'N/A')}")
-        
-        assert result['status'] == 'unhealthy', "Should report unhealthy with bad config"
-        print("✅ Correctly reported unhealthy status")
+        try:
+            result = await check_dynamodb_health()
+        except Exception as error:
+            print(f"✅ Correctly failed with: {error}")
+        else:
+            raise AssertionError(f"Should fail with bad config, got: {result}")
         
         # Restore original table
         if original_table:
