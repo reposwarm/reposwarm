@@ -190,6 +190,12 @@ async def cleanup_old_health_checks() -> Dict:
     Returns:
         Dict with cleanup results
     """
+    from utils.dynamodb_client import in_table_thread
+    return await in_table_thread(_cleanup_old_health_checks)
+
+
+def _cleanup_old_health_checks() -> Dict:
+    """The table calls of cleanup_old_health_checks."""
     activity.logger.info("Cleaning up old health check items")
     
     try:
