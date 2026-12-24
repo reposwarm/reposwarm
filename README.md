@@ -190,7 +190,7 @@ reposwarm config provider setup        # Interactive (Anthropic, Bedrock, LiteLL
 reposwarm config git setup             # Interactive (GitHub, GitLab, CodeCommit, Azure, Bitbucket)
 ```
 
-Self-hosted GitLab or Bitbucket: also set `GITLAB_HOST` or `BITBUCKET_HOST` on the worker to the server's host name (for example `gitlab.example.com`). The worker sends the token only to `gitlab.com` / `bitbucket.org` and to that exact host, over `https`.
+Self-hosted GitLab or Bitbucket: also set `GITLAB_HOST` or `BITBUCKET_HOST` on the worker to the server's host name (for example `gitlab.example.com`). The worker sends the token only to `gitlab.com` / `bitbucket.org` and to that exact host, over `https`. In local development (see below), with `GITLAB_ENABLED=true`, the daily run also gets the repo list for `prompts/repos.json` from `GITLAB_HOST`. It cannot list an own Bitbucket server or a GitLab on another port: add those repos to the file by hand.
 
 ### Adding Repositories
 
