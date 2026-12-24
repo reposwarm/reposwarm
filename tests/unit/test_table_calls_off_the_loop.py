@@ -1,0 +1,171 @@
+"""Table calls of the activities run in table threads, not on the worker's event loop (AUD-CORE-19).
+
+The table is moto's, made slow by a wait before each request is sent: that blocks the calling
+thread the way a slow network does. No request leaves the machine.
+"""
+
+import asyncio
+import os
+import sys
+import threading
+import time
+
+import boto3
+import pytest
+from moto import mock_aws
+from temporalio import activity
+from temporalio.testing import ActivityEnvironment
+
+sys.path.append(os.path.join(os.path.dirname(__file__), "..", "..", "src"))
+
+from activities.dynamodb_health_check_activity import cleanup_old_health_checks  # noqa: E402
+from activities.investigate_activities import cache_dependencies_activity  # noqa: E402
+from utils import dynamodb_client  # noqa: E402
+
+TABLE_THREADS = 8
+HANG = 2  # seconds a hung request lasts at most, so a failing test ends
+
+
+ACTIVITIES = {
+    "cache_dependencies_activity": (cache_dependencies_activity, "r", {"d": "x"}),
+    "cleanup_old_health_checks": (cleanup_old_health_checks,),
+}
+each_activity = pytest.mark.parametrize("name", ACTIVITIES)
+
+
+@pytest.fixture
+def table(monkeypatch):
+    for name in ("DYNAMODB_ENDPOINT", "DYNAMODB_TABLE", "AWS_PROFILE", "AWS_ENDPOINT_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("DYNAMODB_TABLE_NAME", "t")
+    monkeypatch.setenv("PROMPT_CONTEXT_STORAGE", "dynamodb")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setattr(dynamodb_client, "_dynamodb_client", None)
+    with mock_aws():
+        boto3.client("dynamodb", region_name="us-east-1").create_table(
+            TableName="t", BillingMode="PAY_PER_REQUEST",
+            KeySchema=[{"AttributeName": "repository_name", "KeyType": "HASH"},
+                       {"AttributeName": "analysis_timestamp", "KeyType": "RANGE"}],
+            AttributeDefinitions=[{"AttributeName": "repository_name", "AttributeType": "S"},
+                                  {"AttributeName": "analysis_timestamp", "AttributeType": "N"}])
+        yield dynamodb_client.get_dynamodb_client()
+
+
+def before_each_request(client, wait):
+    def handler(**kwargs):
+        wait()  # its value is not returned: botocore would take it as the response
+
+    client.dynamodb.meta.client.meta.events.register_first("before-send.dynamodb", handler)
+
+
+def run(name):
+    function, *args = ACTIVITIES[name]
+    return ActivityEnvironment().run(function, *args)
+
+
+async def longest_block(work):
+    """How long the event loop stood still while work ran, in seconds."""
+    longest, last = 0.0, time.monotonic()
+    task = asyncio.ensure_future(work)
+    while not task.done():
+        await asyncio.sleep(0.01)
+        now = time.monotonic()
+        longest, last = max(longest, now - last), now
+    await task
+    return longest
+
+
+@each_activity
+async def test_the_loop_goes_on_while_the_table_is_slow(table, name):
+    before_each_request(table, lambda: time.sleep(1))
+    assert await longest_block(run(name)) < 0.5
+
+
+async def test_two_first_calls_make_one_client(table, monkeypatch):
+    made = []
+
+    class SlowClient:
+        def __init__(self):
+            made.append(self)
+            time.sleep(0.2)
+
+    monkeypatch.setattr(dynamodb_client, "_dynamodb_client", None)
+    monkeypatch.setattr(dynamodb_client, "DynamoDBClient", SlowClient)
+    first, second = await asyncio.gather(asyncio.to_thread(dynamodb_client.get_dynamodb_client),
+                                         asyncio.to_thread(dynamodb_client.get_dynamodb_client))
+    assert first is second and made == [first]
+
+
+async def test_many_saves_at_once_keep_their_own_data(table):
+    before_each_request(table, lambda: time.sleep(0.02))
+    saved = await asyncio.gather(*[
+        ActivityEnvironment().run(cache_dependencies_activity, f"repo-{n}", {"n": n}) for n in range(40)])
+    assert [table.get_analysis_result(s["deps_reference_key"]) for s in saved] == [f'{{"n": {n}}}' for n in range(40)]
+
+
+async def test_a_table_thread_knows_its_activity():
+    """activity.logger reads this too."""
+    async def activity_id_in_the_thread():
+        return await dynamodb_client.in_table_thread(lambda: activity.info().activity_id)
+
+    assert await ActivityEnvironment().run(activity_id_in_the_thread) == ActivityEnvironment().info.activity_id
+
+
+@pytest.fixture
+def hung(table):
+    """The requests that hang now."""
+    answer, requests = threading.Event(), []
+    before_each_request(table, lambda: requests.append(1) or answer.wait(HANG))
+    yield requests
+    answer.set()
+
+
+async def test_hung_table_threads_do_not_stop_the_loop_or_a_cancel(hung):
+    saves = [asyncio.ensure_future(run("cache_dependencies_activity")) for _ in range(TABLE_THREADS + 2)]
+    assert await longest_block(asyncio.sleep(0.5)) < 0.5
+    assert len(hung) == TABLE_THREADS
+    for save in saves:
+        save.cancel()
+    done, waiting = await asyncio.wait(saves, timeout=1)
+    assert not waiting and all(save.cancelled() for save in done)
+
+
+async def attempt_that_times_out(function, *args):
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(ActivityEnvironment().run(function, *args), 0.3)
+
+
+@pytest.fixture
+def first_request_hangs(table):
+    """The first request hangs until .set()."""
+    answer, first = threading.Event(), [True]
+    before_each_request(table, lambda: first and first.pop() and answer.wait(HANG))
+    yield answer
+    answer.set()
+
+
+async def rows_landed(table, count):
+    while table.table.scan(Select="COUNT")["Count"] < count:
+        await asyncio.sleep(0.05)
+
+
+async def test_a_late_dependencies_write_has_its_own_key(table, first_request_hangs):
+    await attempt_that_times_out(cache_dependencies_activity, "r", {"d": "old"})
+    saved = await ActivityEnvironment().run(cache_dependencies_activity, "r", {"d": "new"})
+    first_request_hangs.set()
+    await rows_landed(table, 2)
+    assert table.get_analysis_result(saved["deps_reference_key"]) == '{"d": "new"}'
+
+
+async def test_a_save_still_waiting_for_a_thread_is_dropped_when_its_activity_ends(table):
+    answer = threading.Event()
+    before_each_request(table, lambda: answer.wait(HANG))
+    hung = [asyncio.ensure_future(run("cleanup_old_health_checks")) for _ in range(TABLE_THREADS)]
+    try:
+        await asyncio.sleep(0.1)
+        await attempt_that_times_out(cache_dependencies_activity, "r", {"d": "old"})
+    finally:
+        answer.set()
+    await asyncio.gather(*hung)
+    await asyncio.sleep(0.3)
+    assert table.table.scan()["Items"] == []
