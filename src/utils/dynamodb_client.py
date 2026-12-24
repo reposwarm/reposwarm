@@ -5,11 +5,15 @@ This module provides a simple interface to interact with DynamoDB for the
 architecture hub storage, similar to how Harvester uses S3.
 """
 
+import asyncio
+import contextvars
 import os
 import json
 import logging
 import random
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -966,8 +970,25 @@ class DynamoDBClient:
         return obj
 
 
+# Table and SSM calls block, so activities run them in these threads, not on the worker's event loop.
+# A pool of their own: the default one is shared with model calls and clones, which take minutes.
+_TABLE_THREADS = ThreadPoolExecutor(max_workers=8, thread_name_prefix="table")
+
+
+async def in_table_thread(fn, *args):
+    """Run fn(*args) in a table thread, with the caller's context (activity.logger needs it).
+
+    When the activity ends first (a timeout, a worker that stops), a call that still waits for a
+    thread is dropped, but a running one goes on and may write late. So use this only for reads and
+    for writes that use a new key each time: a late one then cannot replace or outrank a newer row.
+    """
+    context = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(_TABLE_THREADS, context.run, fn, *args)
+
+
 # Singleton instance for reuse across activities
 _dynamodb_client = None
+_dynamodb_client_lock = threading.Lock()  # two threads must not make two clients
 
 def get_dynamodb_client() -> DynamoDBClient:
     """
@@ -976,6 +997,7 @@ def get_dynamodb_client() -> DynamoDBClient:
     This follows the same pattern as Harvester's S3 client utilities.
     """
     global _dynamodb_client
-    if _dynamodb_client is None:
-        _dynamodb_client = DynamoDBClient()
+    with _dynamodb_client_lock:
+        if _dynamodb_client is None:
+            _dynamodb_client = DynamoDBClient()
     return _dynamodb_client

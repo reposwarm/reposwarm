@@ -2677,6 +2677,12 @@ async def cache_dependencies_activity(repo_name: str, dependencies_data: dict) -
     Returns:
         dict with deps_reference_key
     """
+    from utils.dynamodb_client import in_table_thread
+    return await in_table_thread(_cache_dependencies, repo_name, dependencies_data)
+
+
+def _cache_dependencies(repo_name: str, dependencies_data: dict) -> dict:
+    """The storage calls of cache_dependencies_activity."""
     activity.logger.info(f"Caching dependencies for repository: {repo_name}")
     
     try:
