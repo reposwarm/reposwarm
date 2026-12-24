@@ -188,8 +188,8 @@ def _profile_for_region(model_name: str, bedrock_id: str, region) -> str:
     """Return a `us.` Bedrock ID as a profile for the same model that exists in `region`.
 
     Two rules:
-    1. Never change what works: the `us.` ID is kept where that `us.` profile
-       exists (US regions, ca-central-1, most models in ca-west-1). US regions (including GovCloud),
+    1. Never change what works: the `us.` ID is kept where the table lists `us.`
+       (ca-central-1, most models in ca-west-1). US regions (including GovCloud),
        China, ISO, EUSC and an empty region keep it as before.
     2. Never widen routing silently: `global.` is used only when no narrower
        profile for the model exists in the region. Picking `global.`, or
@@ -213,7 +213,7 @@ def _profile_for_region(model_name: str, bedrock_id: str, region) -> str:
     if "us" in narrower:
         return bedrock_id
     if narrower:
-        resolved, why = f"{narrower[0]}.{model}", f"{bedrock_id!r} does not exist there"
+        resolved, why = f"{narrower[0]}.{model}", "the region's own profile for this model"
     elif model in BEDROCK_GLOBAL_MODELS:
         resolved = f"global.{model}"
         why = ("no narrower profile for this model there" if profiles is not None
