@@ -8,6 +8,7 @@ architecture hub storage, similar to how Harvester uses S3.
 import os
 import json
 import logging
+import random
 import time
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
@@ -16,17 +17,43 @@ from decimal import Decimal
 import boto3
 from boto3.dynamodb.conditions import Key, Attr
 from botocore.config import Config as BotoConfig
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ConnectionError as BotoConnectionError, HTTPClientError
 
 logger = logging.getLogger(__name__)
 
-# Client-side bounds for every table and SSM call. botocore's defaults are 60 s to connect and
-# 60 s per read with up to 10 tries for DynamoDB (legacy mode), so a hung call held the daily
-# repo read's thread for minutes. Here: a page that answers within 15 s is read (the daily
-# read's budget is 20 s), and a fully hung call ends after 2 tries, about 31 s, well under the
-# 2 min start-to-close of the short single-run steps. 2 tries = 1 retry of a throttled or
-# failed call; the activity's own Temporal retries come on top.
+# Client-side bounds for every table and SSM call. botocore's own (60 s to connect, 60 s per read,
+# 4 to 10 tries for DynamoDB, depending on its version) held the daily repo read's thread for
+# minutes on a hung call. Here: a page that answers within 15 s is read (the daily read's budget
+# is 20 s), and a fully hung call ends after 2 tries, about 31 s (a slow connect adds up to 5 s
+# per try), well under the 2 min start-to-close of the short single-run steps. 2 tries = 1 retry
+# of a throttled or failed call (_wait_up_to_a_second_before_the_retry sets the wait after a
+# failed one); the activity's own Temporal retries come on top.
 BOTO_CONFIG = BotoConfig(connect_timeout=5, read_timeout=15, retries={"total_max_attempts": 2, "mode": "standard"})
+
+# For the other AWS calls (CodeCommit, STS): 5 tries with random waits of up to 1, 2, 4 and 8 s.
+# Set here because botocore's default changed from this to 3 tries, within 0.2 s for a 5xx answer.
+FIVE_TRIES_CONFIG = BotoConfig(retries={"total_max_attempts": 5, "mode": "legacy"})
+
+
+def _wait_up_to_a_second_before_the_retry(client) -> None:
+    """Make a table or SSM client wait a random 0 to 1 s before its one retry of a failed call.
+
+    Failed = a 5xx answer or a failed connection. Older botocore versions wait this long by themselves;
+    newer ones wait at most 0.025 s for DynamoDB and 0.05 s for SSM, so both tries fall into the same
+    short outage and a saved step result is paid for again. Not longer, and not a steady wait near 1 s:
+    most activities make these calls on the worker's event loop, where the waits of calls that overlap
+    add up, and a workflow task fails when the loop is blocked for 2 s.
+    """
+    def seconds_to_wait(response, caught_exception, attempts, **kwargs):
+        failed = (isinstance(caught_exception, (BotoConnectionError, HTTPClientError))
+                  or (response is not None and response[0].status_code in (500, 502, 503, 504)))
+        if failed and attempts == 1:
+            return random.random()
+        return None  # botocore's own retry rule decides
+
+    service = client.meta.service_model.service_id.hyphenize()
+    # First, because botocore takes the first answer that is not None.
+    client.meta.events.register_first(f"needs-retry.{service}", seconds_to_wait)
 
 
 def aws_region() -> str:
@@ -74,6 +101,7 @@ class DynamoDBClient:
             kwargs['endpoint_url'] = endpoint_url
             logger.info(f"Using DynamoDB endpoint: {endpoint_url}")
         self.dynamodb = boto3.resource('dynamodb', **kwargs)
+        _wait_up_to_a_second_before_the_retry(self.dynamodb.meta.client)
         self.table = self.dynamodb.Table(self.table_name)
         
         logger.info(f"Initialized DynamoDB client for table: {self.table_name}")
@@ -95,6 +123,7 @@ class DynamoDBClient:
             ]
             
             ssm_client = boto3.client('ssm', region_name=aws_region(), config=BOTO_CONFIG)
+            _wait_up_to_a_second_before_the_retry(ssm_client)
             
             for path in ssm_paths:
                 if not path:  # Skip None values

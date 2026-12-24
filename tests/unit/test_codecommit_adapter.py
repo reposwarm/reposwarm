@@ -12,6 +12,7 @@ import sys
 sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), 'src'))
 
 from investigator.core.git_manager import GitRepositoryManager
+from utils.dynamodb_client import FIVE_TRIES_CONFIG
 
 
 class TestCodeCommitURLDetection:
@@ -245,7 +246,7 @@ class TestCodeCommitRepositoryListing:
             result = manager.list_codecommit_repositories()
 
             assert result['region'] == 'us-east-1'
-            mock_boto_client.assert_called_once_with('codecommit', region_name='us-east-1')
+            mock_boto_client.assert_called_once_with('codecommit', region_name='us-east-1', config=FIVE_TRIES_CONFIG)
 
     @patch('boto3.client')
     def test_list_codecommit_repositories_uses_env_region(self, mock_boto_client):
@@ -261,7 +262,7 @@ class TestCodeCommitRepositoryListing:
             result = manager.list_codecommit_repositories()
 
             assert result['region'] == 'us-west-2'
-            mock_boto_client.assert_called_once_with('codecommit', region_name='us-west-2')
+            mock_boto_client.assert_called_once_with('codecommit', region_name='us-west-2', config=FIVE_TRIES_CONFIG)
 
     @patch('boto3.client')
     def test_list_codecommit_repositories_handles_errors(self, mock_boto_client):

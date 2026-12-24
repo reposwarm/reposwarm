@@ -807,6 +807,7 @@ class GitRepositoryManager:
         """
         try:
             import boto3
+            from utils.dynamodb_client import FIVE_TRIES_CONFIG
 
             # Determine region
             aws_region = region or os.getenv('AWS_DEFAULT_REGION', 'us-east-1')
@@ -814,7 +815,7 @@ class GitRepositoryManager:
             self.logger.info(f"Listing CodeCommit repositories in region {aws_region}")
 
             # Create CodeCommit client
-            codecommit = boto3.client('codecommit', region_name=aws_region)
+            codecommit = boto3.client('codecommit', region_name=aws_region, config=FIVE_TRIES_CONFIG)
 
             # List repositories
             response = codecommit.list_repositories()

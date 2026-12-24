@@ -49,7 +49,8 @@ def validate_environment():
         # AWS credentials can come from IAM role, profile, or env vars
         try:
             import boto3
-            sts = boto3.client('sts')
+            from utils.dynamodb_client import FIVE_TRIES_CONFIG
+            sts = boto3.client('sts', config=FIVE_TRIES_CONFIG)
             identity = sts.get_caller_identity()
             logger.info(f"  ✓ AWS identity: {identity.get('Arn', 'unknown')}")
         except Exception as e:
@@ -77,7 +78,8 @@ def validate_environment():
         if not has_aws_creds:
             try:
                 import boto3
-                boto3.client('sts').get_caller_identity()
+                from utils.dynamodb_client import FIVE_TRIES_CONFIG
+                boto3.client('sts', config=FIVE_TRIES_CONFIG).get_caller_identity()
                 logger.info("  ✓ AWS credentials via IAM role")
             except Exception:
                 warnings.append("No AWS credentials found — DynamoDB caching may not work")
