@@ -83,7 +83,7 @@ On Bedrock a plain model ID, or a `us.` profile ID, becomes the same model's inf
 | region | profile used |
 |---|---|
 | US regions, GovCloud, China, ISO, EUSC (`eusc-*`), no region | `us.` (unchanged) |
-| EU regions | `eu.` (the Fable models: `global.`, but Fable 5.2 is `eu.` in `eu-central-2`, `eu-south-1` and `eu-south-2`) |
+| EU regions | `eu.` (models with no `eu.` profile, today Fable 5 and Fable 5.1: `global.`) |
 | `ap-southeast-2`, `ap-southeast-4` | `au.` (models with no `au.` profile, today the Fable models and Opus 4.5: `global.`) |
 | `ap-southeast-6` | `au.` for Sonnet 4.6, Opus 4.6, Haiku 4.5 and Sonnet 4.5, else `global.` |
 | `ap-south-1`, `ap-south-2` | `in.` where it exists, else `global.` |

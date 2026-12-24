@@ -116,11 +116,20 @@ _BEDROCK_ARN = re.compile(
 # US regions are not listed: there the `us.` IDs above are used as before.
 # The last block was read on 2026-12-24 from each model's card in the Bedrock User
 # Guide (docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html), not live.
-# The cards also list eu. Fable 5.2 and in. Haiku 5.5 for regions of the first block;
-# the live list of 2026-12-15 did not have them, so they are left out there.
+# Two profiles in the first block are newer than its list and come from the same
+# cards and from AWS's announcements, all read on 2026-12-24:
+# - eu. Fable 5.2, posted Dec 23, 2026: "now available on Amazon Bedrock with Europe
+#   (EU) geographic cross-Region inference"; card: "Geo: EU ... Geo inference ID:
+#   eu.anthropic.claude-fable-5-2", from all eight EU regions below.
+#   https://aws.amazon.com/about-aws/whats-new/2026/12/claude-fable-mythos-bedrock-eu/
+# - in. Haiku 5.5, posted Dec 15, 2026: "through India geographic cross-Region
+#   inference in the Asia Pacific (Mumbai) and Asia Pacific (Hyderabad) Regions";
+#   card: "Geo: India ... Geo inference ID: in.anthropic.claude-haiku-5-5".
+#   https://aws.amazon.com/about-aws/whats-new/2026/12/bedrock-claude-haiku-india-cris/
 # Copies to change with it: reposwarm-api src/utils/bedrock-region.ts, reposwarm-askbox src/models.py.
 # shortcut: a static list; re-read it when a model or region is added.
 _EU_MODELS = frozenset({
+    "anthropic.claude-fable-5-2",
     "anthropic.claude-opus-5-5", "anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5",
     "anthropic.claude-opus-5", "anthropic.claude-sonnet-5", "anthropic.claude-opus-4-8",
     "anthropic.claude-opus-4-7", "anthropic.claude-opus-4-6-v1", "anthropic.claude-sonnet-4-6",
@@ -132,12 +141,11 @@ _JP_MODELS = frozenset({
     "anthropic.claude-opus-4-8", "anthropic.claude-opus-4-7", "anthropic.claude-sonnet-4-6",
     "anthropic.claude-haiku-4-5-20251001-v1:0", "anthropic.claude-sonnet-4-5-20250929-v1:0",
 })
-_AU_MODELS = _EU_MODELS - {"anthropic.claude-opus-4-5-20251101-v1:0"}
+_AU_MODELS = _EU_MODELS - {"anthropic.claude-fable-5-2", "anthropic.claude-opus-4-5-20251101-v1:0"}
 _OPUS_4_1 = "anthropic.claude-opus-4-1-20250805-v1:0"
 _CA_MODELS = frozenset({"anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5"})
-_IN_MODELS = frozenset({"anthropic.claude-opus-5", "anthropic.claude-sonnet-5",
+_IN_MODELS = frozenset({"anthropic.claude-haiku-5-5", "anthropic.claude-opus-5", "anthropic.claude-sonnet-5",
                         "anthropic.claude-haiku-4-5-20251001-v1:0"})
-_EU_CARDS = _EU_MODELS | {"anthropic.claude-fable-5-2"}
 BEDROCK_REGION_PROFILES = {
     "eu-west-1": {"eu": _EU_MODELS},
     "eu-west-2": {"eu": _EU_MODELS},
@@ -154,14 +162,14 @@ BEDROCK_REGION_PROFILES = {
     "ap-southeast-1": {},
     "sa-east-1": {},
     # From the model cards:
-    "eu-central-2": {"eu": _EU_CARDS},
-    "eu-south-1": {"eu": _EU_CARDS},
-    "eu-south-2": {"eu": _EU_CARDS},
+    "eu-central-2": {"eu": _EU_MODELS},
+    "eu-south-1": {"eu": _EU_MODELS},
+    "eu-south-2": {"eu": _EU_MODELS},
     "ap-southeast-4": {"au": _AU_MODELS},
     "ap-southeast-6": {"au": frozenset({
         "anthropic.claude-opus-4-6-v1", "anthropic.claude-sonnet-4-6",
         "anthropic.claude-haiku-4-5-20251001-v1:0", "anthropic.claude-sonnet-4-5-20250929-v1:0"})},
-    "ap-south-2": {"in": _IN_MODELS | {"anthropic.claude-haiku-5-5"}},
+    "ap-south-2": {"in": _IN_MODELS},
     # us. is left out for the two models that have ca., so their text stays in Canada.
     "ca-west-1": {"ca": _CA_MODELS,
                   "us": BEDROCK_MODELS - _CA_MODELS - {

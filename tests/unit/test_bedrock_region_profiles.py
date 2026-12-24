@@ -5,6 +5,8 @@ OBSERVED below is written from `aws bedrock list-inference-profiles
 --type-equals SYSTEM_DEFINED --region <r>` (2026-12-15), independently of
 the table in src/model_ids.py, so a wrong rule there fails these tests.
 DOCUMENTED does the same for the regions read from the Bedrock model cards.
+Two profiles are newer than that list and come from the cards too: eu. Fable 5.2
+and in. Haiku 5.5.
 """
 
 import os
@@ -33,13 +35,14 @@ ALIASES = {"claude-sonnet-4-6": "claude-sonnet-4-6-20260120", "claude-opus-4-6":
 
 ALL6 = set(TABLE.values())
 _US = {m: {"us", "global"} for m in ALL6}
-_EU = {m: {"global"} | ({"eu"} if m != "anthropic.claude-fable-5-2" else set()) for m in ALL6}
+_EU = {m: {"eu", "global"} for m in ALL6}
 _AU = {m: {"global"} | ({"au"} if m != "anthropic.claude-fable-5-2" else set()) for m in ALL6}
 _JP_HAS = {"anthropic.claude-sonnet-5-5", "anthropic.claude-opus-5-5",
            "anthropic.claude-haiku-5-5", "anthropic.claude-sonnet-4-6"}
 _JP = {m: {"global"} | ({"jp"} if m in _JP_HAS else set()) for m in ALL6}
 _CA = {m: {"us", "global"} | ({"ca"} if m in {"anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5"} else set())
        for m in ALL6}
+_IN = {m: {"global"} | ({"in"} if m == "anthropic.claude-haiku-5-5" else set()) for m in ALL6}
 _GLOBAL_ONLY = {m: {"global"} for m in ALL6}
 
 # region -> (own geo prefix, table model -> prefixes that exist there)
@@ -50,7 +53,7 @@ OBSERVED = {
     "eu-central-1": ("eu", _EU), "eu-north-1": ("eu", _EU),
     "ap-southeast-2": ("au", _AU),
     "ap-northeast-1": ("jp", _JP), "ap-northeast-3": ("jp", _JP),
-    "ap-south-1": ("in", _GLOBAL_ONLY),  # in. exists, but for none of the table models
+    "ap-south-1": ("in", _IN),
     "ap-northeast-2": (None, _GLOBAL_ONLY), "ap-southeast-1": (None, _GLOBAL_ONLY),
     "sa-east-1": (None, _GLOBAL_ONLY),
 }
@@ -148,7 +151,7 @@ def fresh_log():
 
 @pytest.mark.parametrize("given,region,expect_log", [
     ("us.anthropic.claude-sonnet-5-5", "eu-west-1", True),    # explicit us. rewritten
-    ("claude-fable-5-2", "eu-west-1", True),                  # global. chosen
+    ("claude-fable-5-1", "eu-west-1", True),                  # global. chosen
     ("claude-sonnet-5-5", "me-central-1", True),              # global. chosen (unlisted region)
     ("claude-sonnet-5-5", "eu-west-1", False),                # plain -> eu.: no widening
     ("us.anthropic.claude-opus-5-5", "ca-central-1", False),  # unchanged
