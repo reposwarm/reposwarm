@@ -8,11 +8,10 @@ import logging
 import os
 import sys
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from botocore.exceptions import EndpointConnectionError
+from botocore.exceptions import ClientError, ConnectionClosedError
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'src'))
 
@@ -34,27 +33,25 @@ STS_ERROR = b"<ErrorResponse><Error><Code>InternalFailure</Code><Message>x</Mess
 
 
 class FakeAws:
-    """Fails the first `failures` calls (`status` after `delay` s, or a dropped connection), then answers."""
+    """Fails the first `failures` calls (with `status`, or a dropped connection), then answers."""
 
     def __init__(self):
         self.failures = 0
         self.status = 500
-        self.delay = 0.0
         self.drop = False
-        self.calls = []  # the time each call came in
+        self.calls = 0
 
     def reply(self, handler):
         body = handler.rfile.read(int(handler.headers.get("Content-Length", 0)))
-        self.calls.append(time.monotonic())
+        self.calls += 1
         if b"GetCallerIdentity" in body:
             answer, error = STS_ANSWER, STS_ERROR
         else:
             operation = handler.headers["X-Amz-Target"].rpartition(".")[2]
             answer = json.dumps(ANSWERS[operation]).encode()
             error = b'{"__type": "InternalServerError", "message": "x"}'
-        if len(self.calls) > self.failures:
+        if self.calls > self.failures:
             return 200, answer
-        time.sleep(self.delay)
         return None if self.drop else (self.status, error)
 
 
@@ -97,55 +94,59 @@ def aws(monkeypatch):
 
 # ---------- the table and the lookup of its name ----------
 
-@pytest.mark.parametrize("failure", [500, 502, 503, 504, "dropped connection"])
-def test_a_saved_step_result_is_found_after_three_failed_calls(aws, failure):
-    aws.failures = 3
+@pytest.fixture
+def waits(monkeypatch):
+    """The waits before each retry, in seconds; none is really waited. The random part is fixed at 0.7."""
+    seconds_waited = []
+    monkeypatch.setattr("botocore.endpoint.time.sleep", seconds_waited.append)
+    monkeypatch.setattr("random.random", lambda: 0.7)
+    return seconds_waited
+
+
+def fail_with(aws, failure):
     if failure == "dropped connection":
         aws.drop = True
     else:
         aws.status = failure
 
+
+@pytest.mark.parametrize("failure", [500, 502, 503, 504, "dropped connection"])
+def test_a_saved_step_result_is_found_after_a_failed_call(aws, waits, failure):
+    aws.failures = 1
+    fail_with(aws, failure)
+
     check = InvestigationCache(DynamoDBClient("t")).check_prompt_needs_analysis("r", "hl_overview", "a" * 40)
 
     assert (check["needs_analysis"], check["cached_result"]) == (False, "SAVED")
+    assert waits == [0.7]
 
 
-def test_the_table_name_is_found_after_six_failed_calls(aws):
-    """Six: two failed tries for each of the three names it looks up used to end in the default table."""
-    aws.failures = 6
+def test_the_table_name_is_found_after_a_failed_call(aws, waits):
+    aws.failures = 1
 
     assert DynamoDBClient().table_name == "table-from-ssm"
+    assert waits == [0.7]
 
 
-def test_a_table_that_keeps_failing_is_tried_for_over_a_second_then_given_up(aws):
+@pytest.mark.parametrize("failure", [500, "dropped connection"])
+def test_a_table_that_keeps_failing_is_tried_twice(aws, waits, failure):
+    """Not longer: most activities call the table on the worker's event loop and block it meanwhile."""
     aws.failures = 1000
+    fail_with(aws, failure)
 
-    with pytest.raises(Exception, match="InternalServerError"):
+    with pytest.raises((ClientError, ConnectionClosedError)):
         DynamoDBClient("t").get_analysis_result("k")
 
-    assert 1 < aws.calls[-1] - aws.calls[0] < 6
+    assert (aws.calls, waits) == (2, [0.7])
 
 
-def test_a_table_that_refuses_connections_is_tried_for_over_a_second(aws, monkeypatch):
-    monkeypatch.setenv("DYNAMODB_ENDPOINT", "http://127.0.0.1:1")  # nothing listens there
-    started = time.monotonic()
+def test_a_refused_request_is_not_tried_again(aws, waits):
+    aws.failures, aws.status = 1000, 400
 
-    with pytest.raises(EndpointConnectionError):
+    with pytest.raises(ClientError):
         DynamoDBClient("t").get_analysis_result("k")
 
-    assert time.monotonic() - started > 1
-
-
-def test_a_table_that_fails_slowly_gets_one_more_try_a_second_later(aws):
-    """Only one: slow tries must not add up past the hung-call limit. A second later: the outage
-    that made the first try slow may still be there right after it."""
-    aws.failures, aws.delay = 1000, 2.1
-
-    with pytest.raises(Exception, match="InternalServerError"):
-        DynamoDBClient("t").get_analysis_result("k")
-
-    assert len(aws.calls) == 2
-    assert aws.calls[1] - aws.calls[0] > 2.1 + 0.9
+    assert (aws.calls, waits) == (1, [])
 
 
 # ---------- CodeCommit and the start-up credentials check ----------
