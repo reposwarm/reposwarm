@@ -427,7 +427,7 @@ class GitRepositoryManager:
             reason = self.clone_failure(e.stderr, repo_location, e.returncode, target_dir)
             self.logger.error(f"Git clone failed: {reason}")
 
-            # A resource issue: git killed (an OOM kill is -9), or its index-pack child died
+            # A resource issue: git killed (an OOM kill is -9), or its index-pack or unpack-objects child died
             if _smaller_clone_may_help(e.returncode, e.stderr):
                 self.logger.warning("Detected potential resource issue, attempting shallow clone")
                 if os.path.exists(target_dir):
@@ -486,7 +486,7 @@ class GitRepositoryManager:
             
         except subprocess.CalledProcessError as e:
             if _smaller_clone_may_help(e.returncode, e.stderr):
-                self.logger.error("Even shallow clone was killed or its index-pack died - severe resource constraints")
+                self.logger.error("Even shallow clone was killed or its index-pack or unpack-objects died - severe resource constraints")
                 return self._minimal_clone_fallback(repo_location, target_dir)
             
             raise Exception(f"Shallow clone failed: {self.clone_failure(e.stderr, repo_location, e.returncode, target_dir)}") from None
