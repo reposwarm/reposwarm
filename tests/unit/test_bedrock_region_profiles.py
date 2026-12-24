@@ -4,6 +4,7 @@ worker's region (CORE-8).
 OBSERVED below is written from `aws bedrock list-inference-profiles
 --type-equals SYSTEM_DEFINED --region <r>` (2026-12-15), independently of
 the table in src/model_ids.py, so a wrong rule there fails these tests.
+DOCUMENTED does the same for the regions read from the Bedrock model cards.
 """
 
 import os
@@ -94,6 +95,40 @@ def test_global_is_never_chosen_while_a_narrower_profile_is_recorded(region, pla
             continue
         if recorded or region in US_REGIONS:
             assert not resolved.startswith("global."), f"{given} widened to global. in {region}"
+
+
+# Regions read from the model cards in the Bedrock User Guide (2026-12-24):
+# region -> {prefix: the plain IDs that get it}; every other model gets global.
+_NEW_EU = {"eu": {
+    "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-opus-5",
+    "claude-sonnet-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6",
+    "claude-haiku-4-5", "claude-haiku-4-5-20251001", "claude-opus-4-5", "claude-opus-4-5-20251101",
+    "claude-sonnet-4-5-20250929"}}
+DOCUMENTED = {
+    "eu-central-2": _NEW_EU, "eu-south-1": _NEW_EU, "eu-south-2": _NEW_EU,
+    "ap-southeast-4": {"au": {
+        "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5", "claude-sonnet-5",
+        "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5",
+        "claude-haiku-4-5-20251001", "claude-sonnet-4-5-20250929"}},
+    "ap-southeast-6": {"au": {
+        "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5", "claude-haiku-4-5-20251001",
+        "claude-sonnet-4-5-20250929"}},
+    "ap-south-2": {"in": {
+        "claude-haiku-5-5", "claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5", "claude-haiku-4-5-20251001"}},
+    "ca-west-1": {"ca": {"claude-sonnet-5-5", "claude-haiku-5-5"},
+                  "us": {"claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-opus-5-5",
+                         "claude-opus-5", "claude-sonnet-5", "claude-opus-4-8", "claude-opus-4-7",
+                         "claude-opus-4-6", "claude-sonnet-4-6"}},
+}
+
+
+@pytest.mark.parametrize("region", sorted(DOCUMENTED))
+@pytest.mark.parametrize("plain", sorted(set(BEDROCK_MODEL_IDS) - {"claude-opus-4-1-20250805"}))
+def test_documented_region_uses_its_own_area_before_global(region, plain):
+    us_id = BEDROCK_MODEL_IDS[plain]
+    prefix = next((p for p, plains in DOCUMENTED[region].items() if plain in plains), "global")
+    for given in (plain, us_id):
+        assert resolve_model_id(given, True, region=region) == f"{prefix}.{us_id.split('.', 1)[1]}"
 
 
 @pytest.mark.parametrize("plain", sorted(BEDROCK_MODEL_IDS))
