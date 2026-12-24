@@ -62,6 +62,12 @@ async def check_dynamodb_health() -> Dict:
             "test_key_used": "none"
         }
     
+    from utils.dynamodb_client import in_table_thread
+    return await in_table_thread(_check_dynamodb_table)
+
+
+def _check_dynamodb_table() -> Dict:
+    """The table calls of check_dynamodb_health. Each check has a row of its own, so a late one harms no other."""
     try:
         from utils.dynamodb_client import get_dynamodb_client
         
