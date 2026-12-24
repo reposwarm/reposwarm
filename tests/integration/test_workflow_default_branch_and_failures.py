@@ -22,6 +22,7 @@ import os
 import subprocess
 import sys
 import uuid
+from datetime import timedelta
 
 import pytest
 
@@ -29,9 +30,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'src'))
 
 from temporalio import activity  # noqa: E402
 from temporalio.api.enums.v1 import EventType  # noqa: E402
-from temporalio.client import WorkflowFailureError  # noqa: E402
+from temporalio.client import WorkflowExecutionStatus, WorkflowFailureError  # noqa: E402
 from temporalio.contrib.pydantic import pydantic_data_converter  # noqa: E402
-from temporalio.exceptions import ApplicationError  # noqa: E402
+from temporalio.exceptions import ApplicationError, CancelledError  # noqa: E402
 from temporalio.testing import WorkflowEnvironment  # noqa: E402
 from temporalio.worker import Replayer, Worker  # noqa: E402
 
@@ -347,6 +348,63 @@ async def test_failed_step_ends_the_run_with_its_message(git_repo, monkeypatch, 
     assert cause.type == error_type
     assert cause.non_retryable is permanent
     assert text in cause.message
+
+
+def _failing_health_check(failures):
+    """A health check whose first attempts fail, and the attempts made."""
+    attempts = []
+
+    @activity.defn(name="check_dynamodb_health")
+    async def check() -> dict:
+        attempts.append(activity.info().attempt)
+        if len(attempts) <= failures:
+            raise ValueError("table does not answer")
+        return {"status": "healthy", "message": "fake"}
+
+    return check, attempts
+
+
+async def test_a_run_goes_on_when_the_table_answers_the_third_health_check(git_repo, monkeypatch):
+    _use_table(monkeypatch, [])
+    check, attempts = _failing_health_check(failures=2)
+
+    result, _ = await _run(_replace(check))
+
+    assert result.status == "success"
+    assert attempts == [1, 2, 3]
+
+
+async def test_a_lasting_table_fault_ends_the_run_with_its_cause(git_repo, monkeypatch):
+    _use_table(monkeypatch, [])
+    check, attempts = _failing_health_check(failures=99)
+
+    with pytest.raises(WorkflowFailureError) as err:
+        await _run(_replace(check), timeout=30)
+
+    assert attempts == [1, 2, 3]
+    assert err.value.cause.type == "HealthCheckFailed"
+    assert err.value.cause.message == "DynamoDB health check failed: ValueError: table does not answer"
+
+
+async def test_a_cancel_during_the_health_check_ends_the_run_cancelled():
+    started = asyncio.Event()
+
+    @activity.defn(name="check_dynamodb_health")
+    async def check_waits() -> dict:
+        started.set()
+        await asyncio.sleep(3600)
+
+    async with await WorkflowEnvironment.start_time_skipping(data_converter=pydantic_data_converter) as env:
+        async with Worker(env.client, task_queue=QUEUE, workflows=[InvestigateSingleRepoWorkflow],
+                          activities=[check_waits], graceful_shutdown_timeout=timedelta(0)):
+            handle = await env.client.start_workflow(InvestigateSingleRepoWorkflow.run, REPO,
+                                                     id=f"cancel-{uuid.uuid4()}", task_queue=QUEUE)
+            await asyncio.wait_for(started.wait(), 30)
+            await handle.cancel()
+            with pytest.raises(WorkflowFailureError) as err:
+                await asyncio.wait_for(handle.result(), 30)
+            assert (await handle.describe()).status == WorkflowExecutionStatus.CANCELED
+    assert isinstance(err.value.cause, CancelledError)
 
 
 async def test_batch_path_records_a_permanently_failed_child_and_goes_on(git_repo, monkeypatch):

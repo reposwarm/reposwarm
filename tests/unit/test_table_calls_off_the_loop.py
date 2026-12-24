@@ -12,6 +12,7 @@ import time
 
 import boto3
 import pytest
+from botocore.exceptions import ClientError
 from moto import mock_aws
 from temporalio import activity
 from temporalio.testing import ActivityEnvironment
@@ -190,6 +191,13 @@ async def test_a_late_health_check_removes_its_own_row_only(table, first_request
     first_request_hangs.set()
     await asyncio.sleep(0.5)
     assert [row["repository_name"] for row in table.table.scan()["Items"]] == ["r"]
+
+
+async def test_a_failing_table_fails_the_health_check(table):
+    """An error, not an "unhealthy" answer: only an error starts the workflow's next attempt."""
+    table.table.delete()
+    with pytest.raises(ClientError, match="ResourceNotFoundException"):
+        await run("check_dynamodb_health")
 
 
 async def test_a_save_still_waiting_for_a_thread_is_dropped_when_its_activity_ends(table):
