@@ -364,6 +364,15 @@ def test_a_clone_whose_index_pack_died_is_tried_again_with_less_history(kinds, s
     assert os.path.exists(os.path.join(target, "f.txt"))
 
 
+def test_the_log_of_a_dead_shallow_clone_names_both_children_that_may_have_died(failing_git, tmp_path, caplog):
+    failing_git("full,shallow", "error: unpack-objects died of signal 9\nfatal: unpack-objects failed")
+
+    with caplog.at_level("ERROR", logger=LOG.name):
+        gm.GitRepositoryManager(LOG)._clone_repository(_source_repo(tmp_path), str(tmp_path / "clone"))
+
+    assert "Even shallow clone was killed or its index-pack or unpack-objects died" in caplog.text
+
+
 @pytest.mark.parametrize("said", PLAIN_FAILURES)
 def test_a_plain_clone_failure_is_not_tried_again(said, failing_git, tmp_path, monkeypatch):
     failing_git("full,shallow", said)
