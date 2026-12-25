@@ -187,7 +187,7 @@ class ConfigVerifier:
         print(f"Web URL: {web_url}")
 
         # Test if the repository exists and is accessible
-        github_token = os.getenv("GITHUB_TOKEN")
+        github_token = os.getenv("GITHUB_TOKEN", "").strip()
         if not github_token:
             print("❌ No GitHub token available for testing")
             return
