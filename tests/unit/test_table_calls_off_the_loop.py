@@ -21,7 +21,9 @@ sys.path.append(os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 
 from activities.dynamodb_health_check_activity import check_dynamodb_health, cleanup_old_health_checks  # noqa: E402
 from activities.investigate_activities import (  # noqa: E402
-    cache_dependencies_activity, retrieve_all_results_activity, save_prompt_context_activity)
+    analyze_with_claude_context, cache_dependencies_activity, retrieve_all_results_activity, save_prompt_context_activity)
+from investigator.core.claude_analyzer import ClaudeAnalyzer  # noqa: E402
+from models import AnalyzeWithClaudeInput  # noqa: E402
 from utils import dynamodb_client  # noqa: E402
 
 TABLE_THREADS = 8
@@ -29,7 +31,11 @@ HANG = 2  # seconds a hung request lasts at most, so a failing test ends
 
 
 PROMPT_CONTEXT = {"repo_name": "r", "step_name": "hl_overview"}
+COMMIT = "a" * 40
+MODEL_STEP = AnalyzeWithClaudeInput(latest_commit=COMMIT, context_dict={
+    **PROMPT_CONTEXT, "data_reference_key": "prompt-key", "context_reference_keys": ["r_earlier_step"]})
 ACTIVITIES = {
+    "analyze_with_claude_context": (analyze_with_claude_context, MODEL_STEP),
     "cache_dependencies_activity": (cache_dependencies_activity, "r", {"d": "x"}),
     "cleanup_old_health_checks": (cleanup_old_health_checks,),
     "check_dynamodb_health": (check_dynamodb_health,),
@@ -62,11 +68,22 @@ def table(monkeypatch):
         yield dynamodb_client.get_dynamodb_client()
 
 
-def before_each_request(client, wait):
+@pytest.fixture(autouse=True)
+def model(monkeypatch):
+    """The model's answers, in order; the last one again and again. No model is called."""
+    answers = ["answer"]
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "FAKE")
+    monkeypatch.setattr(ClaudeAnalyzer, "__init__", lambda *args: None)
+    monkeypatch.setattr(ClaudeAnalyzer, "analyze_with_context",
+                        lambda *args, **kwargs: answers.pop(0) if len(answers) > 1 else answers[0])
+    return answers
+
+
+def before_each_request(client, wait, operation=""):
     def handler(**kwargs):
         wait()  # its value is not returned: botocore would take it as the response
 
-    client.dynamodb.meta.client.meta.events.register_first("before-send.dynamodb", handler)
+    client.dynamodb.meta.client.meta.events.register_first(f"before-send.dynamodb{operation}", handler)
 
 
 def run(name):
@@ -88,6 +105,7 @@ async def longest_block(work):
 
 @each_activity
 async def test_the_loop_goes_on_while_the_table_is_slow(table, name):
+    table.save_temporary_analysis_data("prompt-key", "prompt", "tree")
     before_each_request(table, lambda: time.sleep(1))
     assert await longest_block(run(name)) < 0.5
 
@@ -191,6 +209,46 @@ async def test_a_late_health_check_removes_its_own_row_only(table, first_request
     first_request_hangs.set()
     await asyncio.sleep(0.5)
     assert [row["repository_name"] for row in table.table.scan()["Items"]] == ["r"]
+
+
+async def test_a_late_model_result_does_not_hide_the_retrys(table, model):
+    """Both have the same key; the reader takes the one whose save began last."""
+    table.save_temporary_analysis_data("prompt-key", "prompt", "tree")
+    model[:] = ["old", "new"]
+    answer, first = threading.Event(), [True]
+    before_each_request(table, lambda: first and first.pop() and answer.wait(HANG + 2), ".PutItem")
+    await attempt_that_times_out(analyze_with_claude_context, MODEL_STEP)
+    await asyncio.sleep(1.1)  # Temporal waits longer before a retry
+    step = await run("analyze_with_claude_context")
+    answer.set()
+    await rows_landed(table, 3)
+    assert table.get_analysis_result(step.context.result_reference_key) == "new"
+
+
+async def test_a_result_file_is_never_written_late(table, tmp_path, monkeypatch):
+    """File storage has one file per result, so a late write would replace the retry's."""
+    from types import SimpleNamespace
+    from utils.prompt_context_file import FileBasedPromptContextManager
+    monkeypatch.chdir(tmp_path)
+    began, written = threading.Event(), []
+
+    def slow_save(self, reference_key, result_content, **kwargs):
+        began.set()
+        time.sleep(0.5)
+        written.append(result_content)
+        return {"status": "success"}
+
+    monkeypatch.setattr(FileBasedPromptContextManager, "save_analysis_result", slow_save)
+    monkeypatch.setattr("utils.prompt_context.create_prompt_context_from_dict", lambda data: SimpleNamespace(
+        get_prompt_and_context=lambda: {"prompt_content": "p", "repo_structure": "t", "context": None},
+        to_dict=lambda: data))
+    monkeypatch.setenv("PROMPT_CONTEXT_STORAGE", "file")
+    attempt = asyncio.ensure_future(run("analyze_with_claude_context"))
+    while not began.is_set():
+        await asyncio.sleep(0.01)
+    attempt.cancel()
+    await asyncio.wait([attempt])
+    assert written == ["answer"]
 
 
 async def test_a_failing_table_fails_the_health_check(table):
