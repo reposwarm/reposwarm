@@ -1479,7 +1479,7 @@ async def analyze_with_claude_context(input_params: AnalyzeWithClaudeInput) -> A
             commit_to_use = latest_commit if latest_commit else "no-commit"
             
             # Save with cache key format (includes version and commit)
-            cache_save_result = await in_table_thread(functools.partial(
+            save = functools.partial(
                 cache.save_prompt_result,
                 repo_name=repo_name,
                 step_name=step_name,
@@ -1487,7 +1487,12 @@ async def analyze_with_claude_context(input_params: AnalyzeWithClaudeInput) -> A
                 result_content=result,
                 prompt_version=prompt_version,
                 ttl_days=90
-            ))
+            )
+            if os.environ.get('PROMPT_CONTEXT_STORAGE') == 'file':
+                # Not in a thread: a result has one file, so a late write would replace the retry's.
+                cache_save_result = save()
+            else:
+                cache_save_result = await in_table_thread(save)
             
             if cache_save_result["status"] == "success":
                 # Use the cache key as the result key
