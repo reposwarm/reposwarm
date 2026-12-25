@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import boto3
 import pytest
@@ -277,3 +278,17 @@ async def test_a_late_repo_list_does_not_write_the_file(repos_file, monkeypatch)
     answer.set()
     await asyncio.sleep(0.3)
     assert list(json.loads(repos_file.read_text())["repositories"]) == ["o/new"]
+
+
+async def test_a_repo_list_does_not_wait_for_model_calls(repos_file, monkeypatch):
+    """Model calls and clones hold the default threads for minutes."""
+    use_provider(monkeypatch, "github", lambda: ["o/r"])
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+    model_call_ends = threading.Event()
+    model_call = asyncio.ensure_future(asyncio.to_thread(model_call_ends.wait, HANG))
+    try:
+        update = ActivityEnvironment().run(investigate_activities.update_repos_list)
+        assert (await asyncio.wait_for(update, 1))["status"] == "success"
+    finally:
+        model_call_ends.set()
+        await model_call
