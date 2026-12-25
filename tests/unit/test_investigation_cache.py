@@ -193,7 +193,8 @@ class TestInvestigationCache(unittest.TestCase):
             branch_name=self.current_branch,
             analysis_type="investigation",
             analysis_data=analysis_summary,
-            ttl_days=90
+            ttl_days=90,
+            analysis_timestamp=None
         )
     
     def test_save_investigation_metadata_when_storage_error_should_return_error_status(self):

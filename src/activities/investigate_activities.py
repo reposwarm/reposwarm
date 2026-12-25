@@ -1353,7 +1353,7 @@ async def analyze_with_claude_context(input_params: AnalyzeWithClaudeInput) -> A
         from utils.prompt_context import create_prompt_context_from_dict
         from investigator.core.claude_analyzer import ClaudeAnalyzer
         from investigator.core.config import Config
-        from utils.dynamodb_client import get_dynamodb_client
+        from utils.dynamodb_client import get_dynamodb_client, in_table_thread
         from activities.investigation_cache import InvestigationCache
         import logging
         
@@ -1383,11 +1383,12 @@ async def analyze_with_claude_context(input_params: AnalyzeWithClaudeInput) -> A
                     storage_client = create_prompt_context_manager(repo_name)
                 else:
                     from utils.dynamodb_client import get_dynamodb_client
-                    storage_client = get_dynamodb_client()
+                    storage_client = await in_table_thread(get_dynamodb_client)
                 cache = InvestigationCache(storage_client)
                 
                 # Check if this prompt needs analysis for this commit AND version
-                cache_check = cache.check_prompt_needs_analysis(repo_name, step_name, latest_commit, prompt_version)
+                cache_check = await in_table_thread(
+                    cache.check_prompt_needs_analysis, repo_name, step_name, latest_commit, prompt_version)
             
             if cache_check["cached_result"]:
                 # We have a cached result, use it
@@ -1429,11 +1430,11 @@ async def analyze_with_claude_context(input_params: AnalyzeWithClaudeInput) -> A
                 )
         
         # Create PromptContext from dictionary using factory
-        context = create_prompt_context_from_dict(context_dict)
+        context = await in_table_thread(create_prompt_context_from_dict, context_dict)
         
         # Get prompt data and context from DynamoDB
         activity.logger.info(f"Retrieving prompt and context data")
-        data = context.get_prompt_and_context()
+        data = await in_table_thread(context.get_prompt_and_context)
         
         prompt_content = data["prompt_content"]
         repo_structure = data["repo_structure"]
@@ -1482,14 +1483,15 @@ async def analyze_with_claude_context(input_params: AnalyzeWithClaudeInput) -> A
                 storage_client = create_prompt_context_manager(repo_name)
             else:
                 from utils.dynamodb_client import get_dynamodb_client
-                storage_client = get_dynamodb_client()
+                storage_client = await in_table_thread(get_dynamodb_client)
             cache = InvestigationCache(storage_client)
             
             # Use commit SHA if available, otherwise use a placeholder
             commit_to_use = latest_commit if latest_commit else "no-commit"
             
             # Save with cache key format (includes version and commit)
-            cache_save_result = cache.save_prompt_result(
+            save = functools.partial(
+                cache.save_prompt_result,
                 repo_name=repo_name,
                 step_name=step_name,
                 commit_sha=commit_to_use,
@@ -1497,6 +1499,11 @@ async def analyze_with_claude_context(input_params: AnalyzeWithClaudeInput) -> A
                 prompt_version=prompt_version,
                 ttl_days=90
             )
+            if os.environ.get('PROMPT_CONTEXT_STORAGE') == 'file':
+                # Not in a thread: a result has one file, so a late write would replace the retry's.
+                cache_save_result = save()
+            else:
+                cache_save_result = await in_table_thread(save)
             
             if cache_save_result["status"] == "success":
                 # Use the cache key as the result key

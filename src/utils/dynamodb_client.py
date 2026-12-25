@@ -161,7 +161,8 @@ class DynamoDBClient:
                                    branch_name: Optional[str],
                                    analysis_type: str = "investigation",
                                    analysis_data: Optional[Dict[str, Any]] = None,
-                                   ttl_days: Optional[int] = 90) -> Dict[str, Any]:
+                                   ttl_days: Optional[int] = 90,
+                                   analysis_timestamp: Optional[int] = None) -> Dict[str, Any]:
         """
         Save repository investigation metadata to DynamoDB.
         
@@ -173,13 +174,14 @@ class DynamoDBClient:
             analysis_type: Type of analysis (defaults to 'investigation')
             analysis_data: Optional analysis results as a dictionary
             ttl_days: Number of days before the item expires (optional)
+            analysis_timestamp: The row's sort key in epoch seconds (defaults to now)
         
         Returns:
             The saved item including generated timestamps
         """
         try:
             # Generate timestamps
-            current_timestamp = int(datetime.now(timezone.utc).timestamp())
+            current_timestamp = analysis_timestamp or int(datetime.now(timezone.utc).timestamp())
             
             # Prepare item
             item = {
@@ -980,7 +982,9 @@ async def in_table_thread(fn, *args):
 
     When the activity ends first (a timeout, a worker that stops), a call that still waits for a
     thread is dropped, but a running one goes on and may write late. So use this only for reads and
-    for writes that use a new key each time: a late one then cannot replace or outrank a newer row.
+    for writes that a late one cannot harm: it must not replace or outrank a newer row. A write is
+    safe when it uses a new key each time, or when its sort key is the second in which it began and
+    readers take the newest row (the model results): the late one began before the retry's.
     """
     context = contextvars.copy_context()
     return await asyncio.get_running_loop().run_in_executor(_TABLE_THREADS, context.run, fn, *args)
