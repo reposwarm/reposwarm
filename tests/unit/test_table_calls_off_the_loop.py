@@ -5,11 +5,13 @@ thread the way a slow network does. No request leaves the machine.
 """
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import boto3
 import pytest
@@ -20,6 +22,7 @@ from temporalio.testing import ActivityEnvironment
 
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 
+from activities import investigate_activities  # noqa: E402
 from activities.dynamodb_health_check_activity import check_dynamodb_health, cleanup_old_health_checks  # noqa: E402
 from activities.investigation_cache_activities import save_investigation_metadata  # noqa: E402
 from models.activities import SaveMetadataInput  # noqa: E402
@@ -324,3 +327,79 @@ async def test_a_save_still_waiting_for_a_thread_is_dropped_when_its_activity_en
     await asyncio.gather(*hung)
     await asyncio.sleep(0.3)
     assert table.table.scan()["Items"] == []
+
+
+# The daily run's repo lists (file mode): the provider's list blocks too, so it runs in a thread.
+
+REPO_LISTS = ["codecommit", "gitlab", "bitbucket", "azure_devops", "github"]
+
+
+@pytest.fixture
+def repos_file(tmp_path, monkeypatch):
+    """prompts/repos.json of this test, not the repo's own."""
+    monkeypatch.setattr(investigate_activities, "__file__", str(tmp_path / "src" / "activities" / "x.py"))
+    monkeypatch.setenv("REPOS_SOURCE", "file")
+    path = tmp_path / "prompts" / "repos.json"
+    path.parent.mkdir()
+    path.write_text('{"repositories": {}}')
+    return path
+
+
+def use_provider(monkeypatch, provider, list_repos):
+    """The daily list asks this provider, and list_repos answers for it: the repo names."""
+    for name in REPO_LISTS:
+        monkeypatch.setenv(f"{name.upper()}_ENABLED", str(name == provider).lower())
+    if provider == "github":  # a script, which writes repos.json itself
+        monkeypatch.setattr(subprocess, "run", lambda args, **kwargs: subprocess.CompletedProcess(
+            args, 0, f"Total repositories: {len(list_repos())}\n", ""))
+        return
+    from investigator.core.git_manager import GitRepositoryManager
+    monkeypatch.setattr(GitRepositoryManager, f"list_{provider}_repositories", lambda self: {
+        "status": "success", "region": "us-east-1",
+        "repositories": [{"name": name, "clone_url_http": f"https://git.example/{name}"} for name in list_repos()]})
+
+
+@pytest.mark.parametrize("provider", REPO_LISTS)
+async def test_the_loop_goes_on_while_a_repo_list_is_slow(repos_file, monkeypatch, provider):
+    use_provider(monkeypatch, provider, lambda: time.sleep(1) or ["o/r"])
+    results = []
+
+    async def update():
+        results.append(await ActivityEnvironment().run(investigate_activities.update_repos_list))
+
+    assert await longest_block(update()) < 0.5
+    assert results[0]["status"] == "success"
+    if provider != "github":
+        assert list(json.loads(repos_file.read_text())["repositories"]) == ["o/r"]
+
+
+async def test_a_late_repo_list_does_not_write_the_file(repos_file, monkeypatch):
+    answer, calls = threading.Event(), []
+
+    def list_repos():
+        calls.append(1)
+        if len(calls) == 1:
+            answer.wait(HANG)
+            return ["o/old"]
+        return ["o/new"]
+
+    use_provider(monkeypatch, "codecommit", list_repos)
+    await attempt_that_times_out(investigate_activities.update_repos_list)
+    await ActivityEnvironment().run(investigate_activities.update_repos_list)
+    answer.set()
+    await asyncio.sleep(0.3)
+    assert list(json.loads(repos_file.read_text())["repositories"]) == ["o/new"]
+
+
+async def test_a_repo_list_does_not_wait_for_model_calls(repos_file, monkeypatch):
+    """Model calls and clones hold the default threads for minutes."""
+    use_provider(monkeypatch, "github", lambda: ["o/r"])
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+    model_call_ends = threading.Event()
+    model_call = asyncio.ensure_future(asyncio.to_thread(model_call_ends.wait, HANG))
+    try:
+        update = ActivityEnvironment().run(investigate_activities.update_repos_list)
+        assert (await asyncio.wait_for(update, 1))["status"] == "success"
+    finally:
+        model_call_ends.set()
+        await model_call

@@ -31,6 +31,11 @@ async def update_repos_list() -> dict:
     When CODECOMMIT_ENABLED=true, lists repos from CodeCommit via boto3.
     Otherwise, runs the update_repos.py script for GitHub.
 
+    Only the provider's list runs in a thread, not the reading and writing of repos.json: a thread
+    outlives an activity that timed out, and a late write could replace the retry's file (AUD-CORE-19).
+    The GitHub script writes the file itself; its 5 minute limit ends it before this activity's 10.
+    A table thread, not a default one: model calls and clones hold those for minutes.
+
     Returns:
         Dictionary containing the update status and summary
     """
@@ -79,6 +84,7 @@ async def _update_repos_from_github() -> dict:
     """
     import subprocess
     import json
+    from utils.dynamodb_client import in_table_thread
 
     try:
         # Get the path to the update_repos.py script
@@ -90,12 +96,13 @@ async def _update_repos_from_github() -> dict:
         activity.logger.info(f"Running update_repos.py script at: {script_path}")
 
         # Run the script using the same Python interpreter
-        result = subprocess.run(
+        result = await in_table_thread(functools.partial(
+            subprocess.run,
             [sys.executable, script_path],
             capture_output=True,
             text=True,
             timeout=300  # 5 minute timeout for the update process
-        )
+        ))
 
         if result.returncode != 0:
             error_msg = f"Update repos script failed with exit code {result.returncode}. Error: {result.stderr}"
@@ -150,6 +157,7 @@ async def _update_repos_from_codecommit() -> dict:
     """
     import json
     from investigator.core.git_manager import GitRepositoryManager
+    from utils.dynamodb_client import in_table_thread
     import logging
 
     try:
@@ -158,7 +166,7 @@ async def _update_repos_from_codecommit() -> dict:
         git_manager = GitRepositoryManager(logger)
 
         # List CodeCommit repositories
-        result = git_manager.list_codecommit_repositories()
+        result = await in_table_thread(git_manager.list_codecommit_repositories)
 
         if result['status'] != 'success':
             error_msg = f"Failed to list CodeCommit repositories: {result.get('message', 'Unknown error')}"
@@ -262,13 +270,14 @@ async def _update_repos_from_gitlab() -> dict:
     """
     import json
     from investigator.core.git_manager import GitRepositoryManager
+    from utils.dynamodb_client import in_table_thread
     import logging
 
     try:
         logger = logging.getLogger("gitlab_sync")
         git_manager = GitRepositoryManager(logger)
 
-        result = git_manager.list_gitlab_repositories()
+        result = await in_table_thread(git_manager.list_gitlab_repositories)
 
         if result['status'] != 'success':
             error_msg = f"Failed to list GitLab repositories: {result.get('message', 'Unknown error')}"
@@ -353,13 +362,14 @@ async def _update_repos_from_bitbucket() -> dict:
     """
     import json
     from investigator.core.git_manager import GitRepositoryManager
+    from utils.dynamodb_client import in_table_thread
     import logging
 
     try:
         logger = logging.getLogger("bitbucket_sync")
         git_manager = GitRepositoryManager(logger)
 
-        result = git_manager.list_bitbucket_repositories()
+        result = await in_table_thread(git_manager.list_bitbucket_repositories)
 
         if result['status'] != 'success':
             error_msg = f"Failed to list Bitbucket repositories: {result.get('message', 'Unknown error')}"
@@ -444,13 +454,14 @@ async def _update_repos_from_azure_devops() -> dict:
     """
     import json
     from investigator.core.git_manager import GitRepositoryManager
+    from utils.dynamodb_client import in_table_thread
     import logging
 
     try:
         logger = logging.getLogger("azure_devops_sync")
         git_manager = GitRepositoryManager(logger)
 
-        result = git_manager.list_azure_devops_repositories()
+        result = await in_table_thread(git_manager.list_azure_devops_repositories)
 
         if result['status'] != 'success':
             error_msg = f"Failed to list Azure DevOps repositories: {result.get('message', 'Unknown error')}"

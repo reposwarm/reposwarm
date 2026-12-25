@@ -130,3 +130,20 @@ def test_bitbucket_list_asks_bitbucket_org_without_an_own_server(monkeypatch, re
         monkeypatch.setenv("BITBUCKET_HOST", host)
     assert GitRepositoryManager(Mock()).list_bitbucket_repositories()["status"] == "success"
     assert [r.full_url for r in requests] == ["https://api.bitbucket.org/2.0/repositories/user"]
+
+
+@pytest.mark.parametrize("provider", ["gitlab", "bitbucket", "azure_devops"])
+def test_each_list_request_has_a_time_limit(monkeypatch, provider):
+    """Without one, a server that never answers held the list for ever (AUD-CORE-21)."""
+    limits = []
+
+    def no_answer(opener, request, data=None, timeout=None):
+        limits.append(timeout)
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", no_answer)
+    for name in ("AZURE_DEVOPS_PAT", "AZURE_DEVOPS_ORG", "AZURE_DEVOPS_PROJECT"):
+        monkeypatch.setenv(name, "FAKE")
+    result = getattr(GitRepositoryManager(Mock()), f"list_{provider}_repositories")()
+    assert result["status"] == "error" and result["error"] == "timed out"
+    assert limits == [30]
