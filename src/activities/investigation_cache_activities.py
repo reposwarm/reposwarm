@@ -48,6 +48,12 @@ async def check_if_repo_needs_investigation(
     # (latest_commit None), and the run would fail only after every model call.
     require_clone(input_params.repo_path)
 
+    from utils.dynamodb_client import in_table_thread
+    return await in_table_thread(_check_repo_in_table, input_params)
+
+
+def _check_repo_in_table(input_params: CacheCheckInput) -> CacheCheckOutput:
+    """The part of check_if_repo_needs_investigation that blocks: git in the clone, then the table."""
     try:
         # Get current repository state
         activity.logger.info(f"📊 Getting current repository state from {input_params.repo_path}")

@@ -6,6 +6,7 @@ thread the way a slow network does. No request leaves the machine.
 
 import asyncio
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -25,6 +26,8 @@ from activities.investigate_activities import (  # noqa: E402
 from investigator.core.claude_analyzer import ClaudeAnalyzer  # noqa: E402
 from models import AnalyzeWithClaudeInput  # noqa: E402
 from utils import dynamodb_client  # noqa: E402
+from activities.investigation_cache_activities import check_if_repo_needs_investigation  # noqa: E402
+from models.activities import CacheCheckInput  # noqa: E402
 
 TABLE_THREADS = 8
 HANG = 2  # seconds a hung request lasts at most, so a failing test ends
@@ -37,6 +40,8 @@ MODEL_STEP = AnalyzeWithClaudeInput(latest_commit=COMMIT, context_dict={
 ACTIVITIES = {
     "analyze_with_claude_context": (analyze_with_claude_context, MODEL_STEP),
     "cache_dependencies_activity": (cache_dependencies_activity, "r", {"d": "x"}),
+    "check_if_repo_needs_investigation": (check_if_repo_needs_investigation, CacheCheckInput(
+        repo_name="r", repo_url="https://github.com/o/r", repo_path="clone", prompt_versions={"a": "1"})),
     "cleanup_old_health_checks": (cleanup_old_health_checks,),
     "check_dynamodb_health": (check_dynamodb_health,),
     "retrieve_all_results_activity": (retrieve_all_results_activity, {"repo_name": "r", "step_results": {"a": "k"}}),
@@ -86,6 +91,16 @@ def before_each_request(client, wait, operation=""):
     client.dynamodb.meta.client.meta.events.register_first(f"before-send.dynamodb{operation}", handler)
 
 
+@pytest.fixture(autouse=True)
+def clone(tmp_path, monkeypatch):
+    """The current folder holds a git repo with one commit, named clone. Returns the commit."""
+    monkeypatch.chdir(tmp_path)
+    git = ["git", "-c", "user.name=x", "-c", "user.email=x@example.com"]
+    subprocess.run([*git, "init", "-q", "-b", "main", "clone"], check=True)
+    subprocess.run([*git, "-C", "clone", "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    return subprocess.check_output(["git", "-C", "clone", "rev-parse", "HEAD"], text=True).strip()
+
+
 def run(name):
     function, *args = ACTIVITIES[name]
     return ActivityEnvironment().run(function, *args)
@@ -108,6 +123,20 @@ async def test_the_loop_goes_on_while_the_table_is_slow(table, name):
     table.save_temporary_analysis_data("prompt-key", "prompt", "tree")
     before_each_request(table, lambda: time.sleep(1))
     assert await longest_block(run(name)) < 0.5
+
+
+async def test_the_repo_check_answers_from_the_table_and_the_clone(table, clone):
+    table.save_investigation_metadata("r", "https://github.com/o/r", clone, "main")
+    check = await run("check_if_repo_needs_investigation")
+    assert (check.needs_investigation, check.latest_commit, check.branch_name) == (False, clone, "main")
+
+
+async def test_the_repo_check_still_names_the_commit_when_the_table_fails(table, clone, monkeypatch):
+    """The run needs the commit to go on."""
+    monkeypatch.setattr(dynamodb_client, "get_dynamodb_client", lambda: 1 / 0)
+    check = await run("check_if_repo_needs_investigation")
+    assert (check.needs_investigation, check.latest_commit, check.branch_name) == (True, clone, "main")
+    assert check.reason == "Unable to check previous investigations (storage error: division by zero)"
 
 
 async def test_two_first_calls_make_one_client(table, monkeypatch):
