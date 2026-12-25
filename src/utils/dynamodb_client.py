@@ -161,7 +161,8 @@ class DynamoDBClient:
                                    branch_name: Optional[str],
                                    analysis_type: str = "investigation",
                                    analysis_data: Optional[Dict[str, Any]] = None,
-                                   ttl_days: Optional[int] = 90) -> Dict[str, Any]:
+                                   ttl_days: Optional[int] = 90,
+                                   analysis_timestamp: Optional[int] = None) -> Dict[str, Any]:
         """
         Save repository investigation metadata to DynamoDB.
         
@@ -173,13 +174,14 @@ class DynamoDBClient:
             analysis_type: Type of analysis (defaults to 'investigation')
             analysis_data: Optional analysis results as a dictionary
             ttl_days: Number of days before the item expires (optional)
+            analysis_timestamp: The row's sort key in epoch seconds (defaults to now)
         
         Returns:
             The saved item including generated timestamps
         """
         try:
             # Generate timestamps
-            current_timestamp = int(datetime.now(timezone.utc).timestamp())
+            current_timestamp = analysis_timestamp or int(datetime.now(timezone.utc).timestamp())
             
             # Prepare item
             item = {

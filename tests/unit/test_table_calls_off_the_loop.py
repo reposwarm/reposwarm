@@ -21,6 +21,8 @@ from temporalio.testing import ActivityEnvironment
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 
 from activities.dynamodb_health_check_activity import check_dynamodb_health, cleanup_old_health_checks  # noqa: E402
+from activities.investigation_cache_activities import save_investigation_metadata  # noqa: E402
+from models.activities import SaveMetadataInput  # noqa: E402
 from activities.investigate_activities import (  # noqa: E402
     analyze_with_claude_context, cache_dependencies_activity, retrieve_all_results_activity, save_prompt_context_activity)
 from investigator.core.claude_analyzer import ClaudeAnalyzer  # noqa: E402
@@ -31,6 +33,10 @@ from models.activities import CacheCheckInput  # noqa: E402
 
 TABLE_THREADS = 8
 HANG = 2  # seconds a hung request lasts at most, so a failing test ends
+
+
+def investigation(commit):
+    return SaveMetadataInput(repo_name="r", repo_url="https://github.com/o/r", latest_commit=commit, branch_name="main")
 
 
 PROMPT_CONTEXT = {"repo_name": "r", "step_name": "hl_overview"}
@@ -45,6 +51,7 @@ ACTIVITIES = {
     "cleanup_old_health_checks": (cleanup_old_health_checks,),
     "check_dynamodb_health": (check_dynamodb_health,),
     "retrieve_all_results_activity": (retrieve_all_results_activity, {"repo_name": "r", "step_results": {"a": "k"}}),
+    "save_investigation_metadata": (save_investigation_metadata, investigation("a" * 40)),
     "save_prompt_context_activity": (save_prompt_context_activity, PROMPT_CONTEXT, "prompt", "tree"),
 }
 each_activity = pytest.mark.parametrize("name", ACTIVITIES)
@@ -229,6 +236,24 @@ async def test_a_late_prompt_write_has_its_own_key(table, first_request_hangs):
     first_request_hangs.set()
     await rows_landed(table, 2)
     assert table.get_temporary_analysis_data(saved["context"]["data_reference_key"])["prompt_content"] == "new"
+
+
+async def test_a_late_metadata_write_does_not_look_newer_than_the_retrys(table, first_request_hangs):
+    await attempt_that_times_out(save_investigation_metadata, investigation("0" * 40))
+    await asyncio.sleep(1.1)  # Temporal waits longer before a retry
+    saved = await ActivityEnvironment().run(save_investigation_metadata, investigation("1" * 40))
+    first_request_hangs.set()
+    await rows_landed(table, 2)
+    newest = table.get_latest_investigation("r")
+    assert (newest["latest_commit"], newest["analysis_timestamp"]) == ("1" * 40, saved.timestamp)
+
+
+async def test_a_metadata_save_that_waits_for_the_client_keeps_its_start_second(table, monkeypatch):
+    """So a save held up before its request does not look newer than the retry's row either."""
+    monkeypatch.setattr(dynamodb_client, "get_dynamodb_client", lambda: time.sleep(2.1) or table)
+    started = time.time()
+    saved = await run("save_investigation_metadata")
+    assert saved.status == "success" and saved.timestamp < started + 1
 
 
 async def test_a_late_health_check_removes_its_own_row_only(table, first_request_hangs):

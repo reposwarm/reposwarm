@@ -542,7 +542,8 @@ class InvestigationCache:
         branch_name: str,
         analysis_summary: Optional[Dict[str, Any]] = None,
         prompt_versions: Optional[Dict[str, str]] = None,
-        ttl_days: int = 90
+        ttl_days: int = 90,
+        analysis_timestamp: Optional[int] = None
     ) -> Dict[str, Any]:
         """
         Save investigation metadata to storage for future caching checks.
@@ -555,6 +556,7 @@ class InvestigationCache:
             analysis_summary: Optional summary of the analysis results
             prompt_versions: Optional dict of prompt names to versions
             ttl_days: Time-to-live in days for the metadata
+            analysis_timestamp: The row's time in epoch seconds (defaults to now)
         
         Returns:
             Dictionary with save status and details
@@ -590,7 +592,8 @@ class InvestigationCache:
                 branch_name=branch_name,
                 analysis_type="investigation",
                 analysis_data=analysis_data,
-                ttl_days=ttl_days
+                ttl_days=ttl_days,
+                analysis_timestamp=analysis_timestamp
             )
             
             self.logger.info(
