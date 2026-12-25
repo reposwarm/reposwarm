@@ -225,6 +225,32 @@ async def test_a_late_model_result_does_not_hide_the_retrys(table, model):
     assert table.get_analysis_result(step.context.result_reference_key) == "new"
 
 
+async def test_a_result_file_is_never_written_late(table, tmp_path, monkeypatch):
+    """File storage has one file per result, so a late write would replace the retry's."""
+    from types import SimpleNamespace
+    from utils.prompt_context_file import FileBasedPromptContextManager
+    monkeypatch.chdir(tmp_path)
+    began, written = threading.Event(), []
+
+    def slow_save(self, reference_key, result_content, **kwargs):
+        began.set()
+        time.sleep(0.5)
+        written.append(result_content)
+        return {"status": "success"}
+
+    monkeypatch.setattr(FileBasedPromptContextManager, "save_analysis_result", slow_save)
+    monkeypatch.setattr("utils.prompt_context.create_prompt_context_from_dict", lambda data: SimpleNamespace(
+        get_prompt_and_context=lambda: {"prompt_content": "p", "repo_structure": "t", "context": None},
+        to_dict=lambda: data))
+    monkeypatch.setenv("PROMPT_CONTEXT_STORAGE", "file")
+    attempt = asyncio.ensure_future(run("analyze_with_claude_context"))
+    while not began.is_set():
+        await asyncio.sleep(0.01)
+    attempt.cancel()
+    await asyncio.wait([attempt])
+    assert written == ["answer"]
+
+
 async def test_a_failing_table_fails_the_health_check(table):
     """An error, not an "unhealthy" answer: only an error starts the workflow's next attempt."""
     table.table.delete()
