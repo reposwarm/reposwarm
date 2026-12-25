@@ -79,7 +79,7 @@ def detect_repo_type(repo_data: dict, repo_languages: dict) -> str:
 
 def get_github_token() -> Optional[str]:
     """Get GitHub token from environment variables."""
-    token = os.getenv("GITHUB_TOKEN") or os.getenv("GITHUB_ADMIN_ORG_READ_TOKEN")
+    token = os.getenv("GITHUB_TOKEN", "").strip() or os.getenv("GITHUB_ADMIN_ORG_READ_TOKEN", "").strip() or None
     if not token:
         print("Warning: No GitHub token found in environment variables.")
         print("Set GITHUB_TOKEN or GITHUB_ADMIN_ORG_READ_TOKEN for better rate limits.")
