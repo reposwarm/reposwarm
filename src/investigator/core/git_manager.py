@@ -96,11 +96,13 @@ class GitRepositoryManager:
         self.logger = logger
         # The clone commands run in these groups (a clone job's), so its caller can kill them.
         self.git_groups = git_groups or _GitGroups()
-        self.github_token = os.getenv('GITHUB_TOKEN')
+        # Without the line break a secret made from a file ends in: the HTTP libraries refuse a
+        # header with one, and their error text quotes the token.
+        self.github_token = (os.getenv('GITHUB_TOKEN') or '').strip() or None
         self.codecommit_username = os.getenv('CODECOMMIT_USERNAME')
         self.codecommit_password = os.getenv('CODECOMMIT_PASSWORD')
 
-        self.gitlab_token = os.getenv('GITLAB_TOKEN')
+        self.gitlab_token = (os.getenv('GITLAB_TOKEN') or '').strip() or None
         self.bitbucket_username = os.getenv('BITBUCKET_USERNAME')
         self.bitbucket_app_password = os.getenv('BITBUCKET_APP_PASSWORD')
         self.azure_devops_pat = os.getenv('AZURE_DEVOPS_PAT')
