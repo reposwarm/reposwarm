@@ -19,6 +19,9 @@ GIT_CLONE_TIMEOUT_SECONDS = 540
 # job deadline of the manager's git groups (the hub save's is 540 s, under its 600 s start-to-close).
 GIT_PULL_TIMEOUT_SECONDS = 540
 GIT_PUSH_TIMEOUT_SECONDS = 540
+# One request of a GitLab, Bitbucket or Azure DevOps repo list: the longest wait for the server to
+# connect or to send more.
+REPO_LIST_TIMEOUT_SECONDS = 30
 
 # git's own reason for a failure: its fatal/error/remote lines and a push's "! [rejected]" lines. Progress and "Cloning into '<dir>'..."
 # lines are left out (a local path).
@@ -919,7 +922,7 @@ class GitRepositoryManager:
                 req = urllib.request.Request(api_url)
                 req.add_header('PRIVATE-TOKEN', gitlab_token)
 
-                with opener.open(req) as response:
+                with opener.open(req, timeout=REPO_LIST_TIMEOUT_SECONDS) as response:
                     data = json_module.loads(response.read().decode('utf-8'))
 
                 if not data:
@@ -1005,7 +1008,7 @@ class GitRepositoryManager:
                 req = urllib.request.Request(api_url)
                 req.add_header('Authorization', f'Basic {credentials}')
 
-                with urllib.request.urlopen(req) as response:
+                with urllib.request.urlopen(req, timeout=REPO_LIST_TIMEOUT_SECONDS) as response:
                     data = json_module.loads(response.read().decode('utf-8'))
 
                 for repo in data.get('values', []):
@@ -1091,7 +1094,7 @@ class GitRepositoryManager:
             req = urllib.request.Request(api_url)
             req.add_header('Authorization', f'Basic {credentials}')
 
-            with urllib.request.urlopen(req) as response:
+            with urllib.request.urlopen(req, timeout=REPO_LIST_TIMEOUT_SECONDS) as response:
                 data = json_module.loads(response.read().decode('utf-8'))
 
             repositories = []
