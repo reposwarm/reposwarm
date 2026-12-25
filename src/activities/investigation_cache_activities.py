@@ -5,6 +5,7 @@ These activities handle checking if a repository needs investigation
 and saving investigation metadata for future checks.
 """
 
+import functools
 import os
 import logging
 from typing import Dict, Optional
@@ -130,25 +131,29 @@ async def save_investigation_metadata(
     
     try:
         activity.logger.info(f"🗃️  Creating DynamoDB client and cache instance")
-        from utils.dynamodb_client import get_dynamodb_client
+        from utils.dynamodb_client import get_dynamodb_client, in_table_thread
+        
+        # The row's sort key, taken before the thread: a save that timed out may still write late, and
+        # its row must not look newer than the retry's (AUD-CORE-19).
+        started = int(datetime.now(timezone.utc).timestamp())
         
         # Get DynamoDB client and create cache instance
-        dynamodb_client = get_dynamodb_client()
+        dynamodb_client = await in_table_thread(get_dynamodb_client)
         cache = InvestigationCache(dynamodb_client)
         
-        # On the event loop on purpose, not in a table thread: the row's sort key is the second in which
-        # it is made, so a save that timed out and writes late could become the newest row (AUD-CORE-19).
         # Save the investigation metadata
         activity.logger.info(f"💾 Calling cache.save_investigation_metadata...")
-        result = cache.save_investigation_metadata(
+        result = await in_table_thread(functools.partial(
+            cache.save_investigation_metadata,
             repo_name=input_params.repo_name,
             repo_url=input_params.repo_url,
             commit_sha=input_params.latest_commit,
             branch_name=input_params.branch_name,
             analysis_summary=input_params.analysis_summary,
             prompt_versions=input_params.prompt_versions,
-            ttl_days=input_params.ttl_days
-        )
+            ttl_days=input_params.ttl_days,
+            analysis_timestamp=started
+        ))
         
         activity.logger.info(f"✅ ACTIVITY RESULT: save_investigation_metadata status={result.get('status')}")
         # Convert to SaveMetadataOutput model

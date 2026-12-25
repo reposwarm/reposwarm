@@ -382,7 +382,8 @@ class FileBasedPromptContextManager(PromptContextManagerBase):
                                    latest_commit: str, branch_name: str,
                                    analysis_type: str = "investigation",
                                    analysis_data: Dict[str, Any] = None,
-                                   ttl_days: int = 90) -> Dict[str, Any]:
+                                   ttl_days: int = 90,
+                                   analysis_timestamp: Optional[int] = None) -> Dict[str, Any]:
         """
         Save investigation metadata to file storage.
         
@@ -394,6 +395,7 @@ class FileBasedPromptContextManager(PromptContextManagerBase):
             analysis_type: Type of analysis
             analysis_data: Additional analysis data
             ttl_days: TTL in days (ignored in file implementation)
+            analysis_timestamp: Time in epoch seconds (defaults to now)
         
         Returns:
             Dictionary with save status
@@ -414,7 +416,7 @@ class FileBasedPromptContextManager(PromptContextManagerBase):
                 "latest_commit": latest_commit,
                 "branch_name": branch_name,
                 "analysis_type": analysis_type,
-                "analysis_timestamp": time.time(),
+                "analysis_timestamp": analysis_timestamp or time.time(),
                 "analysis_data": analysis_data or {}
             }
             
