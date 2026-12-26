@@ -10,7 +10,6 @@ import contextvars
 import os
 import json
 import logging
-import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -40,19 +39,19 @@ FIVE_TRIES_CONFIG = BotoConfig(retries={"total_max_attempts": 5, "mode": "legacy
 
 
 def _wait_up_to_a_second_before_the_retry(client) -> None:
-    """Make a table or SSM client wait a random 0 to 1 s before its one retry of a failed call.
+    """Make a table or SSM client wait 0.9 s before its one retry of a failed call.
 
-    Failed = a 5xx answer or a failed connection. Older botocore versions wait this long by themselves;
-    newer ones wait at most 0.025 s for DynamoDB and 0.05 s for SSM, so both tries fall into the same
-    short outage and a saved step result is paid for again. Not longer, and not a steady wait near 1 s:
-    most activities make these calls on the worker's event loop, where the waits of calls that overlap
-    add up, and a workflow task fails when the loop is blocked for 2 s.
+    Failed = a 5xx answer or a failed connection. botocore itself waits a random 0 to 1 s (older
+    versions) or at most 0.05 s, so both tries often fall into the same short outage, and a step result
+    that was not saved or not found is paid for again. So long a wait is safe only off the worker's event
+    loop (in_table_thread): on it the waits of calls that overlap add up, and a workflow task fails when
+    the loop is blocked for 2 s.
     """
     def seconds_to_wait(response, caught_exception, attempts, **kwargs):
         failed = (isinstance(caught_exception, (BotoConnectionError, HTTPClientError))
                   or (response is not None and response[0].status_code in (500, 502, 503, 504)))
         if failed and attempts == 1:
-            return random.random()
+            return 0.9
         return None  # botocore's own retry rule decides
 
     service = client.meta.service_model.service_id.hyphenize()
