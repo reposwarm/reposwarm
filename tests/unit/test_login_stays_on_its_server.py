@@ -114,7 +114,7 @@ def test_the_list_follows_a_redirect_on_the_same_server(server, provider, locati
 def test_the_bitbucket_list_stops_at_a_next_page_on_another_server(server, next_page):
     server.answers += [page("bitbucket", "one", next=next_page), page("bitbucket", "two")]
     result = list_repositories("bitbucket")
-    assert result["status"] == "error" and "next page is on another server" in result["message"]
+    assert result["status"] == "error" and "the next page is on another server" in result["message"]
     assert len(server.seen) == 1
 
 
