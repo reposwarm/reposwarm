@@ -48,6 +48,7 @@ def github(monkeypatch):
 
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
     monkeypatch.setenv("NETRC", os.devnull)
+    monkeypatch.delenv("GIT_USER_EMAIL", raising=False)
     monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
     monkeypatch.setenv("DEFAULT_REPO_URL", "https://git.example/o/r")
     return seen
@@ -89,9 +90,11 @@ def test_a_repo_named_dot_github_is_checked_by_its_own_name(github, verify_confi
     assert ("https://github.com/acme/.github/info/refs?service=git-upload-pack", None) in github
 
 
-def test_a_token_in_the_hub_address_is_not_shown(github, verify_config):
+def test_a_token_in_a_repo_address_is_not_shown(github, verify_config, monkeypatch):
+    monkeypatch.setenv("DEFAULT_REPO_URL", f"https://x-access-token:{TOKEN}@github.com/acme/app")
     output = verify_config(f"https://x-access-token:{TOKEN}@github.com/acme/design-digit")
-    assert "github.com/acme/design-digit" in output
+    assert "github.com/acme/design-digit" in output and "github.com/acme/app" in output
+    assert "<architecture-bot@your-org.com>" in output
     assert_no_part_of(TOKEN, output)
 
 

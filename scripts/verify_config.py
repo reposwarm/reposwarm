@@ -18,6 +18,7 @@ sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '
 
 from investigator.core.config import Config
 from investigator.core.git_manager import GitRepositoryManager
+from utils.log_safety import without_userinfo
 
 try:
     from rich.console import Console
@@ -71,8 +72,11 @@ class ConfigVerifier:
 
     def _initialize_git_manager(self):
         """Initialize Git manager if GitHub token is available."""
-        github_token = os.getenv('GITHUB_TOKEN')
-        if github_token:
+        github_token = os.getenv('GITHUB_TOKEN', '').strip()
+        if any(c.isspace() for c in github_token):
+            # requests refuses it and quotes it in its error, so it is not used at all.
+            self._add_error("GITHUB_TOKEN has a blank or a line break inside - set it again")
+        elif github_token:
             # Create a simple logger for the git manager
             import logging
             logger = logging.getLogger('verify-config-git')
@@ -176,15 +180,15 @@ class ConfigVerifier:
         arch_hub_files_dir = os.getenv('ARCH_HUB_FILES_DIR', Config.ARCH_HUB_FILES_DIR)
 
         print(f"Architecture Hub Name: {arch_hub_name}")
-        print(f"Architecture Hub Base URL: {arch_hub_base}")
+        print(f"Architecture Hub Base URL: {without_userinfo(arch_hub_base)}")
         print(f"Architecture Hub Files Dir: {arch_hub_files_dir}")
 
         # Show the constructed URL
         constructed_url = Config.get_arch_hub_repo_url()
-        print(f"Constructed Repository URL: {constructed_url}")
+        print(f"Constructed Repository URL: {without_userinfo(constructed_url)}")
 
         web_url = Config.get_arch_hub_web_url()
-        print(f"Web URL: {web_url}")
+        print(f"Web URL: {without_userinfo(web_url)}")
 
         # Test if the repository exists and is accessible
         github_token = os.getenv("GITHUB_TOKEN", "").strip()
@@ -192,16 +196,14 @@ class ConfigVerifier:
             print("❌ No GitHub token available for testing")
             return
 
-        # Check token format
-        print(f"GitHub token format check: {github_token[:10]}... (length: {len(github_token)})")
-        print(f"Token starts with 'ghp_': {github_token.startswith('ghp_')}")
+        print(f"GitHub token is set (length: {len(github_token)})")
 
         try:
             import requests
 
             # Test API URL instead of web URL
             api_url = f"https://api.github.com/repos{web_url.replace('https://github.com', '')}"
-            print(f"API URL: {api_url}")
+            print(f"API URL: {without_userinfo(api_url)}")
 
             # Test API access first
             api_headers = {
@@ -254,11 +256,11 @@ class ConfigVerifier:
             if not git_url.endswith('.git'):
                 git_url += '.git'
 
-            print(f"Git URL to test: {git_url}")
+            print(f"Git URL to test: {without_userinfo(git_url)}")
 
             # Try to access the git repository via HTTP (without auth for basic connectivity)
-            test_url = git_url.replace('.git', '') + '/info/refs?service=git-upload-pack'
-            print(f"Testing git service: {test_url}")
+            test_url = git_url.removesuffix('.git') + '/info/refs?service=git-upload-pack'
+            print(f"Testing git service: {without_userinfo(test_url)}")
 
             # Test without auth first to see if repo is public
             git_response = requests.get(test_url, timeout=10)
@@ -266,8 +268,12 @@ class ConfigVerifier:
                 print("✅ Git repository is accessible (public repository)")
             elif git_response.status_code == 401:
                 print("ℹ️ Repository requires authentication")
-                # Test with auth
-                git_response = requests.get(test_url, headers=headers, timeout=10)
+                # Test with the login the worker's git uses for this server
+                login = self.git_manager._get_credentials_for_url(git_url)
+                if not login:
+                    print("❌ No login for this server is set")
+                    return
+                git_response = requests.get(test_url, auth=login, timeout=10)
                 if git_response.status_code == 200:
                     print("✅ Git repository is accessible with authentication")
                 else:
@@ -341,13 +347,13 @@ class ConfigVerifier:
 
     def _check_architecture_hub_url(self) -> Tuple[str, str, str, str]:
         """Check architecture hub repository URL."""
-        arch_hub_url = self.config.get_arch_hub_repo_url()
+        arch_hub_url = without_userinfo(self.config.get_arch_hub_repo_url())
         self._add_success(f"Architecture Hub URL: {arch_hub_url}")
         return "✅", "Architecture Hub", arch_hub_url, "Configured"
 
     def _check_architecture_hub_web_url(self) -> Tuple[str, str, str, str]:
         """Check architecture hub web URL."""
-        arch_hub_web = self.config.get_arch_hub_web_url()
+        arch_hub_web = without_userinfo(self.config.get_arch_hub_web_url())
         self._add_success(f"Architecture Hub Web URL: {arch_hub_web}")
         return "✅", "Architecture Hub Web", arch_hub_web, "Configured"
 
@@ -359,7 +365,7 @@ class ConfigVerifier:
 
     def _check_default_repo(self) -> Tuple[str, str, str, str]:
         """Check default repository."""
-        default_repo = os.getenv('DEFAULT_REPO_URL', self.config.DEFAULT_REPO_URL)
+        default_repo = without_userinfo(os.getenv('DEFAULT_REPO_URL', self.config.DEFAULT_REPO_URL))
         self._add_success(f"Default repository: {default_repo}")
         return "✅", "Default Repository", default_repo, "Configured"
 
@@ -444,7 +450,7 @@ class ConfigVerifier:
 
     def _test_arch_hub_access(self) -> Tuple[str, str, str, str]:
         """Test architecture hub repository access."""
-        arch_hub_url = self.config.get_arch_hub_repo_url()
+        arch_hub_url = without_userinfo(self.config.get_arch_hub_repo_url())
         # Extract repo name from URL for display
         repo_display = '/'.join(arch_hub_url.split('/')[-2:]) if '/' in arch_hub_url else arch_hub_url
         try:
@@ -467,7 +473,7 @@ class ConfigVerifier:
 
     def _test_default_repo_access(self) -> Tuple[str, str, str, str]:
         """Test default repository access."""
-        default_repo = os.getenv('DEFAULT_REPO_URL', self.config.DEFAULT_REPO_URL)
+        default_repo = without_userinfo(os.getenv('DEFAULT_REPO_URL', self.config.DEFAULT_REPO_URL))
         # Extract repo name from URL for display
         repo_display = default_repo.split('/')[-1] if '/' in default_repo else default_repo
         try:

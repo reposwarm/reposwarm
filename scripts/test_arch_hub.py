@@ -19,6 +19,7 @@ sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '
 from activities.investigate_activities import save_to_arch_hub
 from investigator.core.git_manager import GitRepositoryManager
 from investigator.core.config import Config
+from utils.log_safety import without_userinfo
 
 class ArchHubTester:
     """Tests the save_to_arch_hub activity functionality."""
@@ -52,9 +53,9 @@ class ArchHubTester:
 
         # Show current configuration
         print("📋 Current Configuration:")
-        print(f"  Architecture Hub URL: {Config.get_arch_hub_repo_url()}")
+        print(f"  Architecture Hub URL: {without_userinfo(Config.get_arch_hub_repo_url())}")
         print(f"  Architecture Hub Name: {os.getenv('ARCH_HUB_REPO_NAME', Config.ARCH_HUB_REPO_NAME)}")
-        print(f"  Architecture Hub Base: {os.getenv('ARCH_HUB_BASE_URL', Config.ARCH_HUB_BASE_URL)}")
+        print(f"  Architecture Hub Base: {without_userinfo(os.getenv('ARCH_HUB_BASE_URL', Config.ARCH_HUB_BASE_URL))}")
         print(f"  Files Directory: {os.getenv('ARCH_HUB_FILES_DIR', Config.ARCH_HUB_FILES_DIR)}")
 
         # Create dummy architecture files
