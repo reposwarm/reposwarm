@@ -111,7 +111,7 @@ class Config:
         # If 2+ path segments (e.g., github.com/org/repo), it's a full repo URL
         if len(path_segments) >= 2:
             # Use the base URL directly, remove .git if present
-            return base_url.rstrip('.git').rstrip('/')
+            return base_url.removesuffix('.git').rstrip('/')
         else:
             # It's an org URL (e.g., github.com/org), append repo name
             return f"{base_url}/{Config.ARCH_HUB_REPO_NAME}"

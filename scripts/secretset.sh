@@ -118,9 +118,12 @@ set_ssm_parameter() {
         return 0
     fi
     
-    # Show first 10 characters of the value for debugging
-    local value_preview="${param_value:0:10}"
-    print_status "Setting $param_name (${value_preview}...)..."
+    # Show the first 10 characters of the value for debugging, and only the length of a secret
+    local value_preview="${param_value:0:10}..."
+    if [ "$param_type" = "SecureString" ]; then
+        value_preview="${#param_value} characters"
+    fi
+    print_status "Setting $param_name (${value_preview})..."
     
     # Capture the error message
     local error_output
@@ -130,8 +133,11 @@ set_ssm_parameter() {
         --value "$param_value" \
         --type "$param_type" \
         --overwrite 2>&1); then
-        print_success "Set $param_name (${value_preview}...)"
+        print_success "Set $param_name (${value_preview})"
     else
+        if [ "$param_type" = "SecureString" ]; then
+            error_output=${error_output//"$param_value"/***}  # AWS may quote the value in its error
+        fi
         print_error "Failed to set $param_name: $error_output"
         return 1
     fi

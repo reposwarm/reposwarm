@@ -19,6 +19,7 @@ sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '
 from activities.investigate_activities import save_to_arch_hub
 from investigator.core.git_manager import GitRepositoryManager
 from investigator.core.config import Config
+from utils.repo_address import shown_address
 
 class ArchHubTester:
     """Tests the save_to_arch_hub activity functionality."""
@@ -52,9 +53,9 @@ class ArchHubTester:
 
         # Show current configuration
         print("📋 Current Configuration:")
-        print(f"  Architecture Hub URL: {Config.get_arch_hub_repo_url()}")
-        print(f"  Architecture Hub Name: {os.getenv('ARCH_HUB_REPO_NAME', Config.ARCH_HUB_REPO_NAME)}")
-        print(f"  Architecture Hub Base: {os.getenv('ARCH_HUB_BASE_URL', Config.ARCH_HUB_BASE_URL)}")
+        print(f"  Architecture Hub URL: {shown_address(Config.get_arch_hub_repo_url())}")
+        print(f"  Architecture Hub Name: {shown_address(os.getenv('ARCH_HUB_REPO_NAME', Config.ARCH_HUB_REPO_NAME))}")
+        print(f"  Architecture Hub Base: {shown_address(os.getenv('ARCH_HUB_BASE_URL', Config.ARCH_HUB_BASE_URL))}")
         print(f"  Files Directory: {os.getenv('ARCH_HUB_FILES_DIR', Config.ARCH_HUB_FILES_DIR)}")
 
         # Create dummy architecture files
@@ -74,7 +75,7 @@ class ArchHubTester:
             print(f"Status: {result.get('status')}")
             print(f"Message: {result.get('message')}")
             print(f"Files saved: {len(result.get('files_saved', []))}")
-            print(f"Repository: {result.get('repository')}")
+            print(f"Repository: {shown_address(result.get('repository') or 'None')}")
 
             if result.get('files_saved'):
                 print("Files saved:")
