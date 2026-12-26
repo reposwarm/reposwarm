@@ -3,11 +3,13 @@
 GitHub and the aws command are stubs, and the tokens are fake. No request leaves the machine.
 """
 
+import base64
 import importlib.util
 import io
 import os
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -100,14 +102,13 @@ def test_a_token_in_a_repo_address_is_not_shown(github, verify_config, monkeypat
     assert_no_part_of(TOKEN, output)
 
 
-@pytest.mark.parametrize("login", [f"x-access-token:{TOKEN}", f"me:12#{TOKEN}"])
-def test_a_token_in_the_hub_address_is_not_shown_when_github_is_down(github, verify_config, monkeypatch, login):
+def test_a_token_in_the_hub_address_is_not_shown_when_github_is_down(github, verify_config, monkeypatch):
     """The error of requests names the address it asked for."""
     def no_server(adapter, request, **kwargs):
         raise requests.ConnectionError(f"no answer from {request.url}")
 
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", no_server)
-    output = verify_config(f"https://{login}@github.com/acme/design-digit")
+    output = verify_config(f"https://x-access-token:{TOKEN}@github.com/acme/design-digit")
     assert "Failed to test git URL: no answer from https://github.com/acme/design-digit/info/refs" in output
     assert_no_part_of(TOKEN, output)
 
@@ -127,9 +128,185 @@ def test_a_damaged_token_is_named_and_not_shown(github, verify_config, monkeypat
     """requests refuses a line break inside a header, and quotes the header in its error."""
     monkeypatch.setenv("GITHUB_TOKEN", f"{TOKEN}\n{TOKEN}")
     output = verify_config("https://github.com/acme/design-digit")
-    assert "GITHUB_TOKEN has a blank or a line break inside" in output
+    assert "GITHUB_TOKEN has a line break inside" in output
     assert_no_part_of(TOKEN, output)
     assert github == []
+
+
+# ---------- the hub's login goes to the hub's own server only ----------
+
+PASSWORD = "QQ11WW22"
+HUB = "https://git.example/o/hub"
+
+
+@pytest.fixture
+def servers(github, monkeypatch):
+    """Every server, each with a private hub: 401 until a login comes. Returns the (server and path, login) each one
+    got; GitHub's API is left out. redirects: {(server and path, needs a login first): new address}."""
+    seen, redirects = [], {}
+
+    def send(adapter, request, **kwargs):
+        sent = request.headers.get("Authorization")
+        login = base64.b64decode(sent.removeprefix("Basic ")) if sent and sent.startswith("Basic ") else sent
+        address = request.url.removesuffix("/info/refs?service=git-upload-pack")
+        response = requests.Response()
+        response.request, response.url = request, request.url
+        response.status_code = 200 if login else 401
+        response.raw = io.BytesIO(f"you sent {sent} {login}".encode())
+        if request.url.startswith("https://api.github.com/"):
+            return response
+        seen.append((address, login))
+        target = redirects.get((address, False)) or (login and redirects.get((address, True)))
+        if target:
+            response.status_code = 302
+            response.headers["Location"] = target
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    return SimpleNamespace(seen=seen, redirects=redirects)
+
+
+# What `git ls-remote` asked and sent for the same addresses, seen with a stub proxy (git 2.50)
+@pytest.mark.parametrize("address, asked, login", [
+    ("https://me:QQ11WW22@git.example/o/hub", HUB, b"me:QQ11WW22"),
+    ("http://me:QQ11WW22@git.example/o/hub", "http://git.example/o/hub", b"me:QQ11WW22"),
+    ("https://me:QQ11WW22@git.example:8443/o/hub", "https://git.example:8443/o/hub", b"me:QQ11WW22"),
+    ("https://me:QQ11WW22@[::1]:8443/o/hub", "https://[::1]:8443/o/hub", b"me:QQ11WW22"),
+    ("https://me:QQ11%40WW22@git.example/o/hub", HUB, b"me:QQ11@WW22"),
+    ("https://me:QQ11%C3%A9@git.example/o/hub", HUB, "me:QQ11\u00e9".encode()),
+    ("https://me:QQ:11+WW'22%zz@git.example/o/hub", HUB, b"me:QQ:11+WW'22%zz"),
+    ("https://me:QQ11WW22@git.example/%40team/hub", "https://git.example/%40team/hub", b"me:QQ11WW22"),
+    ("https://QQ11WW22@git.example/o/hub", HUB, b"QQ11WW22:"),
+    ("https://:QQ11WW22@git.example/o/hub", HUB, b":QQ11WW22"),
+    ("https://git.example/o/hub", HUB, None),
+])
+def test_the_hub_is_asked_where_and_with_what_git_asks(servers, verify_config, address, asked, login):
+    output = verify_config(address)
+    assert servers.seen == [(asked, None)] + ([(asked, login)] if login else [])
+    assert_no_part_of(PASSWORD, output)
+
+
+def test_a_user_name_alone_is_tried_before_the_login_that_is_set(servers, verify_config, monkeypatch):
+    """As git does. A server that takes no user name alone then gets the token."""
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", refuse(servers.seen))
+    verify_config("https://me@github.com/o/hub")
+    assert servers.seen == [("https://github.com/o/hub", login) for login in
+                            (None, _basic_auth_str("me", ""), _basic_auth_str("x-access-token", TOKEN))]
+
+
+def refuse(seen):
+    def send(adapter, request, **kwargs):
+        response = requests.Response()
+        response.request, response.url, response.status_code, response.raw = request, request.url, 401, io.BytesIO()
+        if not request.url.startswith("https://api.github.com/"):
+            seen.append((request.url.removesuffix("/info/refs?service=git-upload-pack"),
+                         request.headers.get("Authorization")))
+        return response
+    return send
+
+
+@pytest.mark.parametrize("address", [
+    "https://me:QQ11WW22@git.example/@team/hub",
+    "https://org:QQ11WW22@dev.azure.com/org/R@corp.example/_git/hub",
+    "https://me:12/QQ11WW22@git.example/o/hub",
+    "https://me:12#QQ11WW22@git.example/o/hub",
+    "https://me:12?QQ11WW22@git.example/o/hub",
+    "https://me:QQ11@WW22@git.example/o/hub",
+    "https://me:QQ11\\WW22@git.example/o/hub",
+    "https://git.example\\@other.example/QQ11WW22/hub",
+    "https://me:QQ11 WW22@git.example/o/hub",
+    "https://me:QQ11%0aWW22@git.example/o/hub",
+    "https://me:QQ11WW22@git%2eexample/o/hub",
+    "https://me:QQ11WW22@git.example:0/o/hub",
+    "https://me:QQ11WW22@git.example:99999/o/hub",
+    "https://git.example/o/hub?token=QQ11WW22",
+    "HTTPS://me:QQ11WW22@git.example/o/hub",
+    "https:/me:QQ11WW22@git.example/o/hub",
+    "me:QQ11WW22@git.example/o/hub",
+    "me:QQ11/WW22@git.example/o/hub",
+    "me:QQ11 'WW22@git.example/o/hub",
+])
+def test_an_address_that_can_be_read_in_two_ways_is_not_asked_and_not_shown(servers, verify_config, monkeypatch, address):
+    monkeypatch.setenv("DEFAULT_REPO_URL", address)
+    monkeypatch.setattr(Config, "DEFAULT_REPO_URL", address)
+    output = verify_config(address)
+    assert servers.seen == []
+    assert "The hub was not checked" in output
+    assert_no_part_of(PASSWORD, output)
+
+
+def test_an_ssh_hub_is_shown_and_not_asked(servers, verify_config):
+    output = verify_config("git@github.com:acme")
+    assert "***@github.com:acme/architecture-hub.git" in output
+    assert "The hub was not checked" in output
+    assert servers.seen == []
+
+
+@pytest.mark.parametrize("after_login", [False, True])
+@pytest.mark.parametrize("target, login", [
+    ("https://git.example/new/hub", b"me:QQ11WW22"),
+    ("/new/hub", b"me:QQ11WW22"),
+    ("https://other.example/o/hub", None),
+    ("https://git.example:8443/o/hub", None),
+    ("http://git.example/o/hub", None),
+])
+def test_the_login_stays_on_the_hubs_server_after_a_redirect(servers, verify_config, after_login, target, login):
+    servers.redirects[HUB, after_login] = target
+    output = verify_config("https://me:QQ11WW22@git.example/o/hub")
+    new = target if "://" in target else f"https://git.example{target}"
+    assert (new, None if login is None or not after_login else login) in servers.seen
+    assert [sent for asked, sent in servers.seen if asked == new][-1] == login
+    assert ("accessible with authentication" in output) == (login is not None)
+    assert_no_part_of(PASSWORD, output)
+
+
+@pytest.mark.parametrize("target", ["https://git.example\\@other.example/o/hub", "https://u:p@other.example/o/hub",
+                                    "ssh://other.example/o/hub", "https://[QQ11WW22/o/hub"])
+def test_a_redirect_to_an_odd_address_is_not_followed(servers, verify_config, target):
+    servers.redirects[HUB, True] = target
+    output = verify_config("https://me:QQ11WW22@git.example/o/hub")
+    assert servers.seen == [(HUB, None), (HUB, b"me:QQ11WW22")]
+    assert_no_part_of(PASSWORD, output)
+
+
+@pytest.mark.parametrize("hub", ["https://me:QQ11WW22@git.example/o/hub", "https://github.com/o/hub"])
+@pytest.mark.parametrize("fails", ["answer", "error"])
+def test_a_login_that_the_server_repeats_is_not_shown(servers, verify_config, monkeypatch, hub, fails):
+    def repeat(adapter, request, **kwargs):
+        sent = request.headers.get("Authorization", "")
+        said = f"you sent {sent} {base64.b64decode(sent[6:]) if sent.startswith('Basic ') else ''}"
+        if fails == "error" and sent:
+            raise requests.ConnectionError(said)
+        response = requests.Response()
+        response.request, response.url, response.status_code = request, request.url, 403 if sent else 401
+        response.raw = io.BytesIO(said.encode())
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", repeat)
+    monkeypatch.setattr("investigator.core.git_manager.GitRepositoryManager.validate_github_token",
+                        lambda self: {"status": "valid", "user": "me"})
+    monkeypatch.setattr("investigator.core.git_manager.GitRepositoryManager.check_repository_permissions",
+                        lambda self, url: {"status": "allowed"})
+    output = verify_config(hub)
+    for login in (PASSWORD, TOKEN, _basic_auth_str("me", PASSWORD)[6:], _basic_auth_str("x-access-token", TOKEN)[6:]):
+        assert_no_part_of(login, output)
+
+
+def test_a_public_hub_is_checked_with_a_blank_inside_the_token(github, verify_config, monkeypatch):
+    """GitHub refuses such a token, but it can be sent."""
+    def public(adapter, request, **kwargs):
+        response = requests.Response()
+        response.request, response.url = request, request.url
+        response.status_code = 200 if "Authorization" not in request.headers else 401
+        response.raw = io.BytesIO(b'{"name": "design-digit"}')
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", public)
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_FAKE FAKEFAKE")
+    output = verify_config("https://github.com/acme/design-digit")
+    assert "Repository is public and accessible without authentication" in output
+    assert "Git repository is accessible (public repository)" in output
+    assert_no_part_of("ghp_FAKE FAKEFAKE", output)
 
 
 # ---------- mise deploy-secrets ----------
