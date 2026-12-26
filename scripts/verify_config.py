@@ -11,6 +11,7 @@ import sys
 import asyncio
 from pathlib import Path
 from typing import Dict, List, Tuple, Any
+from urllib.parse import urljoin
 import requests
 
 # Add src to path so we can import our modules
@@ -18,7 +19,7 @@ sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '
 
 from investigator.core.config import Config
 from investigator.core.git_manager import GitRepositoryManager
-from utils.log_safety import without_userinfo
+from utils.repo_address import RepoAddress, read_address, shown_address
 
 try:
     from rich.console import Console
@@ -31,6 +32,10 @@ except ImportError:
 
 class ConfigVerifier:
     """Verifies RepoSwarm configuration and tests repository access."""
+
+    NOT_CHECKED = ("only a plain https:// or http:// address is asked. In a login or a path, "
+                   "write @ as %40, / as %2F, ? as %3F, # as %23 and \\ as %5C")
+    MAX_REQUESTS = 10  # to one hub, logins and redirects together
 
     def __init__(self):
         self.config = Config
@@ -73,9 +78,9 @@ class ConfigVerifier:
     def _initialize_git_manager(self):
         """Initialize Git manager if GitHub token is available."""
         github_token = os.getenv('GITHUB_TOKEN', '').strip()
-        if any(c.isspace() for c in github_token):
+        if '\n' in github_token or '\r' in github_token:
             # requests refuses it and quotes it in its error, so it is not used at all.
-            self._add_error("GITHUB_TOKEN has a blank or a line break inside - set it again")
+            self._add_error("GITHUB_TOKEN has a line break inside - set it again")
         elif github_token:
             # Create a simple logger for the git manager
             import logging
@@ -179,17 +184,21 @@ class ConfigVerifier:
         arch_hub_base = os.getenv('ARCH_HUB_BASE_URL', Config.ARCH_HUB_BASE_URL)
         arch_hub_files_dir = os.getenv('ARCH_HUB_FILES_DIR', Config.ARCH_HUB_FILES_DIR)
 
-        print(f"Architecture Hub Name: {arch_hub_name}")
-        print(f"Architecture Hub Base URL: {without_userinfo(arch_hub_base)}")
+        print(f"Architecture Hub Name: {shown_address(arch_hub_name)}")
+        print(f"Architecture Hub Base URL: {shown_address(arch_hub_base)}")
         print(f"Architecture Hub Files Dir: {arch_hub_files_dir}")
 
         # Show the constructed URL
         constructed_url = Config.get_arch_hub_repo_url()
-        print(f"Constructed Repository URL: {without_userinfo(constructed_url)}")
+        print(f"Constructed Repository URL: {shown_address(constructed_url)}")
 
-        # Without a login in it: it is asked for below, and an error names the address
-        web_url = without_userinfo(Config.get_arch_hub_web_url()).replace('***@', '')
-        print(f"Web URL: {web_url}")
+        web_url = Config.get_arch_hub_web_url()
+        print(f"Web URL: {shown_address(web_url)}")
+
+        hub = read_address(web_url)
+        if not hub:
+            print(f"⚠️  The hub was not checked: {self.NOT_CHECKED}")
+            return
 
         # Test if the repository exists and is accessible
         github_token = os.getenv("GITHUB_TOKEN", "").strip()
@@ -199,11 +208,17 @@ class ConfigVerifier:
 
         print(f"GitHub token is set (length: {len(github_token)})")
 
-        try:
-            import requests
+        if hub.server[1] == 'github.com':
+            self._test_hub_api(hub, github_token)
+        self._test_hub_git_service(hub)
 
-            # Test API URL instead of web URL
-            api_url = f"https://api.github.com/repos{web_url.replace('https://github.com', '')}"
+    def _test_hub_api(self, hub: RepoAddress, github_token: str):
+        """Ask GitHub's API for the hub, first with the token, then without it.
+
+        The text of an answer or an error is not shown: it may repeat the token.
+        """
+        try:
+            api_url = f"https://api.github.com/repos{hub.path}"
             print(f"API URL: {api_url}")
 
             # Test API access first
@@ -219,72 +234,99 @@ class ConfigVerifier:
 
             if api_response.status_code == 200:
                 print("✅ GitHub API is accessible")
-                try:
-                    repo_data = api_response.json()
-                    print(f"Repository name: {repo_data.get('name', 'Unknown')}")
-                    print(f"Repository owner: {repo_data.get('owner', {}).get('login', 'Unknown')}")
-                    print(f"Private: {repo_data.get('private', 'Unknown')}")
-                    print(f"Permissions: {repo_data.get('permissions', {})}")
-                except Exception as json_e:
-                    print(f"❌ Failed to parse API JSON response: {json_e}")
-                    print(f"API Response: {api_response.text[:500]}...")
+                self._print_repo_data(api_response)
             else:
                 print(f"❌ GitHub API not accessible (HTTP {api_response.status_code})")
-                print(f"API Response: {api_response.text[:200]}...")
 
                 # Try without token to see if it's a public repo
                 print("Testing API access without token (for public repos)...")
                 api_response_no_auth = requests.get(api_url, headers={'X-GitHub-Api-Version': '2026-03-10'}, timeout=10)
                 if api_response_no_auth.status_code == 200:
                     print("✅ Repository is public and accessible without authentication")
-                    try:
-                        repo_data = api_response_no_auth.json()
-                        print(f"Repository name: {repo_data.get('name', 'Unknown')}")
-                        print(f"Repository owner: {repo_data.get('owner', {}).get('login', 'Unknown')}")
-                        print(f"Private: {repo_data.get('private', 'Unknown')}")
-                    except Exception as json_e:
-                        print(f"❌ Failed to parse public API response: {json_e}")
+                    self._print_repo_data(api_response_no_auth)
                 else:
                     print(f"❌ Repository not accessible even without auth (HTTP {api_response_no_auth.status_code})")
 
         except Exception as e:
-            print(f"❌ Failed to test API: {e}")
+            print(f"❌ Failed to test API: {type(e).__name__}")
 
-        # Test the git URL format
+    def _print_repo_data(self, api_response):
+        """Print what GitHub's API says about the hub."""
         try:
-            print("\nTesting git URL format...")
-            git_url = f"{web_url}.git"
-            print(f"Git URL to test: {git_url}")
+            repo_data = api_response.json()
+            print(f"Repository name: {repo_data.get('name', 'Unknown')}")
+            print(f"Repository owner: {repo_data.get('owner', {}).get('login', 'Unknown')}")
+            print(f"Private: {repo_data.get('private', 'Unknown')}")
+            print(f"Permissions: {repo_data.get('permissions', {})}")
+        except Exception as e:
+            print(f"❌ Failed to parse API JSON response: {type(e).__name__}")
 
-            # Try to access the git repository via HTTP (without auth for basic connectivity)
-            test_url = web_url + '/info/refs?service=git-upload-pack'
-            print(f"Testing git service: {test_url}")
-
-            # Test without auth first to see if repo is public
-            git_response = requests.get(test_url, timeout=10)
-            if git_response.status_code == 200:
-                print("✅ Git repository is accessible (public repository)")
-            elif git_response.status_code == 401:
-                print("ℹ️ Repository requires authentication")
-                # Test with the login the worker's git uses: the address's own, else the one set for this server
-                login = requests.utils.get_auth_from_url(constructed_url)
-                if not any(login):
-                    login = self.git_manager._get_credentials_for_url(git_url)
-                if not login:
-                    print("❌ No login for this server is set")
-                    return
-                git_response = requests.get(test_url, auth=login, timeout=10)
-                if git_response.status_code == 200:
-                    print("✅ Git repository is accessible with authentication")
-                else:
-                    print(f"❌ Git repository not accessible with authentication (HTTP {git_response.status_code})")
-                    print(f"Response: {git_response.text[:200]}...")
-            else:
-                print(f"❌ Git repository not accessible (HTTP {git_response.status_code})")
-                print(f"Response: {git_response.text[:200]}...")
-
+    def _test_hub_git_service(self, hub: RepoAddress):
+        """Ask the hub's git server for the hub, as git does."""
+        print("\nTesting git URL format...")
+        test_url = f"{hub.url}/info/refs?service=git-upload-pack"
+        print(f"Testing git service: {test_url}")
+        try:
+            status, at_hub, login = self._ask_as_git(hub, test_url)
         except Exception as e:
             print(f"❌ Failed to test git URL: {e}")
+            return
+
+        if status == 200:
+            print("✅ Git repository is accessible" + (" with authentication" if login else " (public repository)"))
+        elif status == 401 and not at_hub:
+            print("❌ The hub's server redirects to another server, which wants a login. It does not get the hub's login")
+        elif status == 401 and not login:
+            print("❌ Repository requires authentication, and no login for this server is set")
+        elif login:
+            print(f"❌ Git repository not accessible with authentication (HTTP {status})")
+        else:
+            print(f"❌ Git repository not accessible (HTTP {status})")
+
+    def _ask_as_git(self, hub: RepoAddress, url: str):
+        """GET url as git does: with no login, then after a 401 with each login git has for the hub.
+
+        Redirects are followed one by one, because a login goes to the hub's own server only.
+        Returns the last HTTP status, whether the hub's server gave it, and the login used by then.
+        """
+        logins = self._hub_logins(hub)
+        login = None
+        for _ in range(self.MAX_REQUESTS):
+            at_hub = read_address(url.partition('?')[0]).server == hub.server
+            try:
+                response = requests.get(url, auth=login if at_hub else None, timeout=10, allow_redirects=False)
+            except requests.RequestException as e:
+                if not login:
+                    raise
+                # Its text may repeat what the server said, and the server knows the login by now
+                raise ConnectionError(f"{type(e).__name__} after the login was sent") from None
+            if response.is_redirect:
+                url = self._redirect_target(url, response.headers['Location'])
+            elif response.status_code == 401 and at_hub and logins:
+                login = logins.pop(0)
+            else:
+                return response.status_code, at_hub, login
+        raise ConnectionError("too many redirects")
+
+    def _hub_logins(self, hub: RepoAddress) -> List[Tuple[bytes, bytes]]:
+        """The login in the hub's address; without a password in it, also the one set for its server."""
+        logins = [hub.login] if hub.login else []
+        if not hub.login or not hub.login[1]:
+            set_login = self.git_manager._get_credentials_for_url(hub.url)
+            if set_login:
+                logins.append(tuple(os.fsencode(part) for part in set_login))
+        return logins
+
+    def _redirect_target(self, url: str, location: str) -> str:
+        """The address a redirect leads to, when it can be read without doubt."""
+        try:
+            target = urljoin(url, location)
+        except ValueError:
+            target = ''
+        address = read_address(target.partition('?')[0])
+        if not address or address.login:
+            raise ConnectionError("the server redirects to an address that cannot be read")
+        return target
 
     # Individual check methods - each returns a tuple (status, setting_name, value, details)
     def _check_claude_model(self) -> Tuple[str, str, str, str]:
@@ -347,13 +389,13 @@ class ConfigVerifier:
 
     def _check_architecture_hub_url(self) -> Tuple[str, str, str, str]:
         """Check architecture hub repository URL."""
-        arch_hub_url = without_userinfo(self.config.get_arch_hub_repo_url())
+        arch_hub_url = shown_address(self.config.get_arch_hub_repo_url())
         self._add_success(f"Architecture Hub URL: {arch_hub_url}")
         return "✅", "Architecture Hub", arch_hub_url, "Configured"
 
     def _check_architecture_hub_web_url(self) -> Tuple[str, str, str, str]:
         """Check architecture hub web URL."""
-        arch_hub_web = without_userinfo(self.config.get_arch_hub_web_url())
+        arch_hub_web = shown_address(self.config.get_arch_hub_web_url())
         self._add_success(f"Architecture Hub Web URL: {arch_hub_web}")
         return "✅", "Architecture Hub Web", arch_hub_web, "Configured"
 
@@ -365,7 +407,7 @@ class ConfigVerifier:
 
     def _check_default_repo(self) -> Tuple[str, str, str, str]:
         """Check default repository."""
-        default_repo = without_userinfo(os.getenv('DEFAULT_REPO_URL', self.config.DEFAULT_REPO_URL))
+        default_repo = shown_address(os.getenv('DEFAULT_REPO_URL', self.config.DEFAULT_REPO_URL))
         self._add_success(f"Default repository: {default_repo}")
         return "✅", "Default Repository", default_repo, "Configured"
 
@@ -424,13 +466,17 @@ class ConfigVerifier:
         ]
 
         # Test architecture hub access
-        arch_hub_url = self.config.get_arch_hub_repo_url()
-        if 'github.com' in arch_hub_url:
+        arch_hub = read_address(self.config.get_arch_hub_repo_url())
+        if not arch_hub:
+            self._add_warning(f"The architecture hub was not checked: {self.NOT_CHECKED}")
+        elif arch_hub.server[1] == 'github.com':
             repo_checks.append((self._test_arch_hub_access, "Architecture Hub", "", "", ""))
 
         # Test default repo access
-        default_repo = os.getenv('DEFAULT_REPO_URL', self.config.DEFAULT_REPO_URL)
-        if 'github.com' in default_repo:
+        default_repo = read_address(os.getenv('DEFAULT_REPO_URL', self.config.DEFAULT_REPO_URL))
+        if not default_repo:
+            self._add_warning(f"The default repository was not checked: {self.NOT_CHECKED}")
+        elif default_repo.server[1] == 'github.com':
             repo_checks.append((self._test_default_repo_access, "Default Repository", "", "", ""))
 
         # Run repository tests
@@ -450,7 +496,7 @@ class ConfigVerifier:
 
     def _test_arch_hub_access(self) -> Tuple[str, str, str, str]:
         """Test architecture hub repository access."""
-        arch_hub_url = without_userinfo(self.config.get_arch_hub_repo_url())
+        arch_hub_url = read_address(self.config.get_arch_hub_repo_url()).url
         # Extract repo name from URL for display
         repo_display = '/'.join(arch_hub_url.split('/')[-2:]) if '/' in arch_hub_url else arch_hub_url
         try:
@@ -473,7 +519,7 @@ class ConfigVerifier:
 
     def _test_default_repo_access(self) -> Tuple[str, str, str, str]:
         """Test default repository access."""
-        default_repo = without_userinfo(os.getenv('DEFAULT_REPO_URL', self.config.DEFAULT_REPO_URL))
+        default_repo = read_address(os.getenv('DEFAULT_REPO_URL', self.config.DEFAULT_REPO_URL)).url
         # Extract repo name from URL for display
         repo_display = default_repo.split('/')[-1] if '/' in default_repo else default_repo
         try:

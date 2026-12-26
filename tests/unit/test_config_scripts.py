@@ -85,7 +85,7 @@ def test_a_private_hub_is_checked_with_the_token(github, verify_config, hub):
 
 def test_the_github_token_is_not_sent_to_a_hub_on_another_server(github, verify_config):
     output = verify_config("https://git.example/acme/hub")
-    assert "No login for this server" in output
+    assert "no login for this server is set" in output
     assert [login for url, login in github if url.startswith("https://git.example/")] == [None]
 
 
