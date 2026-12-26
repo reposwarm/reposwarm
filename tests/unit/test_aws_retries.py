@@ -97,10 +97,9 @@ def aws(monkeypatch):
 
 @pytest.fixture
 def waits(monkeypatch):
-    """The waits before each retry, in seconds; none is really waited. The random part is fixed at 0.7."""
+    """The waits before each retry, in seconds; none is really waited."""
     seconds_waited = []
     monkeypatch.setattr("botocore.endpoint.time", SimpleNamespace(sleep=seconds_waited.append))
-    monkeypatch.setattr("random.random", lambda: 0.7)
     return seconds_waited
 
 
@@ -119,26 +118,26 @@ def test_a_saved_step_result_is_found_after_a_failed_call(aws, waits, failure):
     check = InvestigationCache(DynamoDBClient("t")).check_prompt_needs_analysis("r", "hl_overview", "a" * 40)
 
     assert (check["needs_analysis"], check["cached_result"]) == (False, "SAVED")
-    assert waits == [0.7]
+    assert waits == [0.9]
 
 
 def test_the_table_name_is_found_after_a_failed_call(aws, waits):
     aws.failures = 1
 
     assert DynamoDBClient().table_name == "table-from-ssm"
-    assert waits == [0.7]
+    assert waits == [0.9]
 
 
 @pytest.mark.parametrize("failure", [500, "dropped connection"])
 def test_a_table_that_keeps_failing_is_tried_twice(aws, waits, failure):
-    """Not longer: most activities call the table on the worker's event loop and block it meanwhile."""
+    """Not more often: the call holds one of the 8 table threads meanwhile."""
     aws.failures = 1000
     fail_with(aws, failure)
 
     with pytest.raises((ClientError, ConnectionClosedError)):
         DynamoDBClient("t").get_analysis_result("k")
 
-    assert (aws.calls, waits) == (2, [0.7])
+    assert (aws.calls, waits) == (2, [0.9])
 
 
 def test_a_table_that_refuses_connections_is_tried_again_after_the_wait(aws, waits, monkeypatch):
@@ -147,7 +146,7 @@ def test_a_table_that_refuses_connections_is_tried_again_after_the_wait(aws, wai
     with pytest.raises(EndpointConnectionError):
         DynamoDBClient("t").get_analysis_result("k")
 
-    assert waits == [0.7]
+    assert waits == [0.9]
 
 
 def test_a_refused_request_is_not_tried_again(aws, waits):
