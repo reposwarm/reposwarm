@@ -92,6 +92,27 @@ def _smaller_clone_may_help(returncode, stderr) -> bool:
     return returncode == -9 or _index_pack_died(returncode, stderr) or bool(_KILLED_WORD.search(stderr or ""))
 
 
+def _check_same_server(url: str, host: str, says: str) -> None:
+    """Raise unless url is on host itself, over https: no other server may get host's token or password."""
+    new = urlparse(url)
+    if new.scheme != 'https' or new.netloc.lower() not in (host, f'{host}:443'):
+        raise ValueError(f"{host} {says} another server ({new.scheme}://{new.hostname}), "
+                         "which does not get the login")
+
+
+def _same_server_opener(host: str):
+    """A urllib opener that follows a redirect only on host: urllib sends the login along on every redirect."""
+    # Not at module level: Temporal's workflow sandbox imports this file and refuses urllib.request there.
+    import urllib.request
+
+    class SameServerRedirects(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            _check_same_server(newurl, host, "redirects to")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    return urllib.request.build_opener(SameServerRedirects)
+
+
 class GitRepositoryManager:
     """Handles Git repository operations."""
 
@@ -106,9 +127,9 @@ class GitRepositoryManager:
         self.codecommit_password = os.getenv('CODECOMMIT_PASSWORD')
 
         self.gitlab_token = (os.getenv('GITLAB_TOKEN') or '').strip() or None
-        self.bitbucket_username = os.getenv('BITBUCKET_USERNAME')
-        self.bitbucket_app_password = os.getenv('BITBUCKET_APP_PASSWORD')
-        self.azure_devops_pat = os.getenv('AZURE_DEVOPS_PAT')
+        self.bitbucket_username = (os.getenv('BITBUCKET_USERNAME') or '').strip() or None
+        self.bitbucket_app_password = (os.getenv('BITBUCKET_APP_PASSWORD') or '').strip() or None
+        self.azure_devops_pat = (os.getenv('AZURE_DEVOPS_PAT') or '').strip() or None
         # Self-hosted GitLab / Bitbucket: the exact host that may get the token.
         self.gitlab_host = (os.getenv('GITLAB_HOST') or '').strip().lower().rstrip('.') or None
         self.bitbucket_host = (os.getenv('BITBUCKET_HOST') or '').strip().lower().rstrip('.') or None
@@ -904,18 +925,7 @@ class GitRepositoryManager:
 
             self.logger.info(f"Listing GitLab repositories from {base_url}")
 
-            # Not at module level: Temporal's workflow sandbox imports this file and refuses urllib.request there.
-            class SameServerRedirects(urllib.request.HTTPRedirectHandler):
-                """urllib sends the token along on a redirect: follow one on the same https server only."""
-
-                def redirect_request(self, req, fp, code, msg, headers, newurl):
-                    new = urlparse(newurl)
-                    if (new.scheme, new.netloc.lower()) != ('https', host):
-                        raise ValueError(f"{host} redirects to another server ({new.scheme}://{new.hostname}), "
-                                         "which does not get the token")
-                    return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-            opener = urllib.request.build_opener(SameServerRedirects)
+            opener = _same_server_opener(host)
             repositories = []
             page = 1
 
@@ -982,7 +992,7 @@ class GitRepositoryManager:
 
             bb_username = username or self.bitbucket_username
             bb_app_password = app_password or self.bitbucket_app_password
-            bb_workspace = workspace or os.getenv('BITBUCKET_WORKSPACE', bb_username)
+            bb_workspace = workspace or (os.getenv('BITBUCKET_WORKSPACE', bb_username) or '').strip()
 
             if not bb_username or not bb_app_password:
                 return {
@@ -1001,7 +1011,9 @@ class GitRepositoryManager:
             self.logger.info(f"Listing Bitbucket repositories in workspace {bb_workspace}")
 
             repositories = []
-            api_url = f"https://api.bitbucket.org/2.0/repositories/{bb_workspace}"
+            host = 'api.bitbucket.org'
+            opener = _same_server_opener(host)
+            api_url = f"https://{host}/2.0/repositories/{bb_workspace}"
 
             # Create basic auth header
             credentials = base64.b64encode(f"{bb_username}:{bb_app_password}".encode()).decode()
@@ -1010,7 +1022,7 @@ class GitRepositoryManager:
                 req = urllib.request.Request(api_url)
                 req.add_header('Authorization', f'Basic {credentials}')
 
-                with urllib.request.urlopen(req, timeout=REPO_LIST_TIMEOUT_SECONDS) as response:
+                with opener.open(req, timeout=REPO_LIST_TIMEOUT_SECONDS) as response:
                     data = json_module.loads(response.read().decode('utf-8'))
 
                 for repo in data.get('values', []):
@@ -1027,6 +1039,8 @@ class GitRepositoryManager:
                     })
 
                 api_url = data.get('next')
+                if api_url:
+                    _check_same_server(api_url, host, "says the next page is on")
 
             self.logger.info(f"Found {len(repositories)} Bitbucket repositories")
 
@@ -1062,8 +1076,8 @@ class GitRepositoryManager:
             import base64
 
             azure_pat = pat or self.azure_devops_pat
-            azure_org = organization or os.getenv('AZURE_DEVOPS_ORG')
-            azure_project = project or os.getenv('AZURE_DEVOPS_PROJECT')
+            azure_org = organization or (os.getenv('AZURE_DEVOPS_ORG') or '').strip()
+            azure_project = project or (os.getenv('AZURE_DEVOPS_PROJECT') or '').strip()
 
             if not azure_pat:
                 return {
@@ -1088,7 +1102,8 @@ class GitRepositoryManager:
 
             self.logger.info(f"Listing Azure DevOps repositories in {azure_org}/{azure_project}")
 
-            api_url = f"https://dev.azure.com/{azure_org}/{azure_project}/_apis/git/repositories?api-version=7.1"
+            host = 'dev.azure.com'
+            api_url = f"https://{host}/{azure_org}/{azure_project}/_apis/git/repositories?api-version=7.1"
 
             # Create basic auth header (empty username, PAT as password)
             credentials = base64.b64encode(f":{azure_pat}".encode()).decode()
@@ -1096,7 +1111,7 @@ class GitRepositoryManager:
             req = urllib.request.Request(api_url)
             req.add_header('Authorization', f'Basic {credentials}')
 
-            with urllib.request.urlopen(req, timeout=REPO_LIST_TIMEOUT_SECONDS) as response:
+            with _same_server_opener(host).open(req, timeout=REPO_LIST_TIMEOUT_SECONDS) as response:
                 data = json_module.loads(response.read().decode('utf-8'))
 
             repositories = []
