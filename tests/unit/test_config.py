@@ -148,3 +148,8 @@ class TestArchHubURLConstruction:
             result = Config.get_arch_hub_web_url()
 
             assert result == "https://github.com/reposwarm/architecture-hub"
+
+    @pytest.mark.parametrize("base_url", ["https://github.com/acme/design-digit", "https://github.com/acme/design-digit.git"])
+    def test_get_arch_hub_web_url_keeps_every_letter_of_the_name(self, monkeypatch, base_url):
+        monkeypatch.setattr(Config, "ARCH_HUB_BASE_URL", base_url)
+        assert Config.get_arch_hub_web_url() == "https://github.com/acme/design-digit"

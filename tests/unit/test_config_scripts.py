@@ -1,0 +1,131 @@
+"""scripts/verify_config.py checks a private hub (AUD-CORE-28), and no script shows a part of a token (AUD-CORE-27).
+
+GitHub and the aws command are stubs, and the tokens are fake. No request leaves the machine.
+"""
+
+import importlib.util
+import io
+import os
+import subprocess
+import sys
+
+import pytest
+import requests
+from requests.auth import _basic_auth_str
+
+ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
+sys.path.append(os.path.join(ROOT, "src"))
+
+from investigator.core.config import Config  # noqa: E402
+
+TOKEN = "ghp_FAKEFAKEFAKEFAKE"
+
+
+def assert_no_part_of(secret, output):
+    parts = {secret[i:i + 4] for i in range(len(secret) - 3)}
+    assert not [part for part in parts if part in output]
+
+
+# ---------- mise verify-config ----------
+
+@pytest.fixture
+def github(monkeypatch):
+    """GitHub with one private repo, acme/design-digit. Returns the (address, Authorization header) it got."""
+    seen = []
+    logins = {"https://api.github.com/user": f"token {TOKEN}",
+              "https://api.github.com/repos/acme/design-digit": f"token {TOKEN}",
+              "https://github.com/acme/design-digit/info/refs?service=git-upload-pack":
+                  _basic_auth_str("x-access-token", TOKEN)}  # what the worker's git sends
+
+    def send(adapter, request, **kwargs):
+        login = request.headers.get("Authorization")
+        seen.append((request.url, login))
+        response = requests.Response()
+        response.request, response.url = request, request.url
+        response.status_code = 200 if login and login == logins.get(request.url) else 401
+        response.raw = io.BytesIO(b'{"login": "me", "name": "design-digit", "permissions": {"push": true}}')
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    monkeypatch.setenv("NETRC", os.devnull)
+    monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
+    monkeypatch.setenv("DEFAULT_REPO_URL", "https://git.example/o/r")
+    return seen
+
+
+@pytest.fixture
+def verify_config(monkeypatch, capfd):
+    """Runs the script for a hub address and returns all it prints."""
+    def run(hub):
+        monkeypatch.setenv("ARCH_HUB_BASE_URL", hub)
+        monkeypatch.setattr(Config, "ARCH_HUB_BASE_URL", hub)
+        spec = importlib.util.spec_from_file_location("verify_config", os.path.join(ROOT, "scripts", "verify_config.py"))
+        script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(script)
+        verifier = script.ConfigVerifier()
+        verifier.console = None  # plain text: a rich table cuts long values
+        verifier.verify()
+        return "".join(capfd.readouterr())
+    return run
+
+
+@pytest.mark.parametrize("hub", ["https://github.com/acme/design-digit", "https://github.com/acme/design-digit.git"])
+def test_a_private_hub_is_checked_with_the_token(github, verify_config, hub):
+    output = verify_config(hub)
+    assert "Git repository is accessible with authentication" in output
+    assert "GitHub API is accessible" in output
+    assert "not defined" not in output
+    assert_no_part_of(TOKEN, output)
+
+
+def test_the_github_token_is_not_sent_to_a_hub_on_another_server(github, verify_config):
+    output = verify_config("https://git.example/acme/hub")
+    assert "No login for this server" in output
+    assert [login for url, login in github if url.startswith("https://git.example/")] == [None]
+
+
+def test_a_repo_named_dot_github_is_checked_by_its_own_name(github, verify_config):
+    verify_config("https://github.com/acme/.github")
+    assert ("https://github.com/acme/.github/info/refs?service=git-upload-pack", None) in github
+
+
+def test_a_token_in_the_hub_address_is_not_shown(github, verify_config):
+    output = verify_config(f"https://x-access-token:{TOKEN}@github.com/acme/design-digit")
+    assert "github.com/acme/design-digit" in output
+    assert_no_part_of(TOKEN, output)
+
+
+def test_a_damaged_token_is_named_and_not_shown(github, verify_config, monkeypatch):
+    """requests refuses a line break inside a header, and quotes the header in its error."""
+    monkeypatch.setenv("GITHUB_TOKEN", f"{TOKEN}\n{TOKEN}")
+    output = verify_config("https://github.com/acme/design-digit")
+    assert "GITHUB_TOKEN has a blank or a line break inside" in output
+    assert_no_part_of(TOKEN, output)
+    assert github == []
+
+
+# ---------- mise deploy-secrets ----------
+
+SECRETS = {"TEMPORAL_API_KEY": "QQ11WW22EE33", "ANTHROPIC_API_KEY": "RR44TT55YY66ZZ", "GITHUB_TOKEN": TOKEN}
+
+
+@pytest.mark.parametrize("answer", ["exit 0", 'echo "Value $8 is not valid" >&2; exit 1'])
+def test_deploy_secrets_stores_each_secret_and_shows_none(tmp_path, answer):
+    aws = tmp_path / "bin" / "aws"
+    aws.parent.mkdir()
+    aws.write_text(f'#!/bin/bash\n[ "$1" = sts ] && exit 0\necho "$6 $8" >> stored\n{answer}\n')
+    aws.chmod(0o755)
+    (tmp_path / ".env").write_text("TEMPORAL_SERVER_URL=temporal.example:7233\n"
+                                   + "".join(f"{name}={value}\n" for name, value in SECRETS.items()))
+    result = subprocess.run(["bash", os.path.abspath(os.path.join(ROOT, "scripts", "secretset.sh"))], cwd=tmp_path,
+                            env={"PATH": f"{aws.parent}:{os.environ['PATH']}"}, capture_output=True, text=True)
+
+    assert result.returncode == 0
+    stored = (tmp_path / "stored").read_text()
+    assert "temporal_host temporal.example" in stored
+    output = result.stdout + result.stderr
+    assert "temporal_host (temporal.e...)" in output
+    for value in SECRETS.values():
+        assert value in stored
+        assert_no_part_of(value, output)
+        assert f"({len(value)} characters)" in output
