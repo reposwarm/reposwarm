@@ -34,8 +34,8 @@ class ConfigVerifier:
     """Verifies RepoSwarm configuration and tests repository access."""
 
     NOT_CHECKED = ("only a plain https:// or http:// address is asked. In a login or a path, "
-                   "write @ as %40, / as %2F, ? as %3F, # as %23 and \\ as %5C")
-    MAX_REQUESTS = 10  # to one hub, logins and redirects together
+                   "write @ as %40, / as %2F, ? as %3F, # as %23, : as %3A and \\ as %5C")
+    MAX_REQUESTS = 20  # to one hub, logins and redirects together
 
     def __init__(self):
         self.config = Config
@@ -170,7 +170,7 @@ class ConfigVerifier:
         if not self.git_manager:
             print("\n🔍 ARCHITECTURE HUB DEBUG")
             print("-" * 30)
-            print("⚠️  Cannot test architecture hub access (no GitHub token)")
+            print("⚠️  Cannot test architecture hub access (no usable GitHub token)")
             return
 
         print("\n🔍 ARCHITECTURE HUB DEBUG")
@@ -289,13 +289,16 @@ class ConfigVerifier:
         Redirects are followed one by one, because a login goes to the hub's own server only.
         Returns the last HTTP status, whether the hub's server gave it, and the login used by then.
         """
+        def no_login(request):  # with auth=None, requests would send a login from ~/.netrc
+            return request
+
         logins = self._hub_logins(hub)
         login = None
         for _ in range(self.MAX_REQUESTS):
             at_hub = read_address(url.partition('?')[0]).server == hub.server
             try:
-                response = requests.get(url, auth=login if at_hub else None, timeout=10, allow_redirects=False)
-            except requests.RequestException as e:
+                response = requests.get(url, auth=login if at_hub and login else no_login, timeout=10, allow_redirects=False)
+            except Exception as e:
                 if not login:
                     raise
                 # Its text may repeat what the server said, and the server knows the login by now
@@ -309,13 +312,12 @@ class ConfigVerifier:
         raise ConnectionError("too many redirects")
 
     def _hub_logins(self, hub: RepoAddress) -> List[Tuple[bytes, bytes]]:
-        """The login in the hub's address; without a password in it, also the one set for its server."""
-        logins = [hub.login] if hub.login else []
-        if not hub.login or not hub.login[1]:
-            set_login = self.git_manager._get_credentials_for_url(hub.url)
-            if set_login:
-                logins.append(tuple(os.fsencode(part) for part in set_login))
-        return logins
+        """The login in the hub's address, or in ~/.netrc; without a password in the address, also the one set for its server."""
+        if hub.login and hub.login[1]:
+            return [hub.login]
+        first = hub.login or requests.utils.get_netrc_auth(hub.url)
+        logins = [first, self.git_manager._get_credentials_for_url(hub.url)]
+        return [tuple(os.fsencode(part) for part in login) for login in logins if login]
 
     def _redirect_target(self, url: str, location: str) -> str:
         """The address a redirect leads to, when it can be read without doubt."""
@@ -327,6 +329,11 @@ class ConfigVerifier:
         if not address or address.login:
             raise ConnectionError("the server redirects to an address that cannot be read")
         return target
+
+    @staticmethod
+    def _api_message(result: Dict[str, Any]) -> str:
+        """What the git manager says about GitHub's API, without the text of an error: that may repeat the token."""
+        return "GitHub's API gave no usable answer" if 'error' in result else result['message']
 
     # Individual check methods - each returns a tuple (status, setting_name, value, details)
     def _check_claude_model(self) -> Tuple[str, str, str, str]:
@@ -455,10 +462,10 @@ class ConfigVerifier:
             token_value = f"{token_result['user']}"
             token_details = "Valid"
         else:
-            self._add_error(f"GitHub token invalid: {token_result['message']}")
+            self._add_error(f"GitHub token invalid: {self._api_message(token_result)}")
             token_status = "❌"
             token_value = "INVALID"
-            token_details = token_result['message']
+            token_details = self._api_message(token_result)
 
         # Test repository access
         repo_checks = [
@@ -511,11 +518,11 @@ class ConfigVerifier:
                 self._add_warning(f"Architecture Hub ({arch_hub_url}) access: Repository not found")
                 return "⚠️", f"Arch Hub ({repo_display})", "NOT FOUND", "Repository not found"
             else:
-                self._add_warning(f"Architecture Hub ({arch_hub_url}) access: {perm_result['message']}")
-                return "⚠️", f"Arch Hub ({repo_display})", "UNKNOWN", perm_result['message']
+                self._add_warning(f"Architecture Hub ({arch_hub_url}) access: {self._api_message(perm_result)}")
+                return "⚠️", f"Arch Hub ({repo_display})", "UNKNOWN", self._api_message(perm_result)
         except Exception as e:
-            self._add_warning(f"Architecture Hub access test failed: {str(e)}")
-            return "⚠️", f"Arch Hub ({repo_display})", "TEST FAILED", str(e)
+            self._add_warning(f"Architecture Hub access test failed: {type(e).__name__}")
+            return "⚠️", f"Arch Hub ({repo_display})", "TEST FAILED", type(e).__name__
 
     def _test_default_repo_access(self) -> Tuple[str, str, str, str]:
         """Test default repository access."""
@@ -534,11 +541,11 @@ class ConfigVerifier:
                 self._add_warning(f"Default Repository ({default_repo}) access: Repository not found")
                 return "⚠️", f"Default Repo ({repo_display})", "NOT FOUND", "Repository not found"
             else:
-                self._add_warning(f"Default Repository ({default_repo}) access: {perm_result['message']}")
-                return "⚠️", f"Default Repo ({repo_display})", "UNKNOWN", perm_result['message']
+                self._add_warning(f"Default Repository ({default_repo}) access: {self._api_message(perm_result)}")
+                return "⚠️", f"Default Repo ({repo_display})", "UNKNOWN", self._api_message(perm_result)
         except Exception as e:
-            self._add_warning(f"Default Repository access test failed: {str(e)}")
-            return "⚠️", "Default Repository", "TEST FAILED", str(e)
+            self._add_warning(f"Default Repository access test failed: {type(e).__name__}")
+            return "⚠️", "Default Repository", "TEST FAILED", type(e).__name__
 
     def _display_table(self, title: str, results: List[Tuple[str, str, str, str]]):
         """Display results in a table format."""

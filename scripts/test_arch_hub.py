@@ -54,7 +54,7 @@ class ArchHubTester:
         # Show current configuration
         print("📋 Current Configuration:")
         print(f"  Architecture Hub URL: {shown_address(Config.get_arch_hub_repo_url())}")
-        print(f"  Architecture Hub Name: {os.getenv('ARCH_HUB_REPO_NAME', Config.ARCH_HUB_REPO_NAME)}")
+        print(f"  Architecture Hub Name: {shown_address(os.getenv('ARCH_HUB_REPO_NAME', Config.ARCH_HUB_REPO_NAME))}")
         print(f"  Architecture Hub Base: {shown_address(os.getenv('ARCH_HUB_BASE_URL', Config.ARCH_HUB_BASE_URL))}")
         print(f"  Files Directory: {os.getenv('ARCH_HUB_FILES_DIR', Config.ARCH_HUB_FILES_DIR)}")
 

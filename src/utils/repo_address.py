@@ -34,6 +34,8 @@ def read_address(address: str) -> RepoAddress | None:
         port = parts.port or {"http": 80, "https": 443}[parts.scheme]
     except ValueError:
         return None
+    if ':' in (parts.password or '') and '%' in parts.password:
+        return None  # git leaves a %XX before a `:` as it is
     user, password = (unquote_to_bytes(part or "") for part in (parts.username, parts.password))
     if any(byte < 0x20 or byte == 0x7F for byte in user + password):
         return None  # git refuses a line break in a login
