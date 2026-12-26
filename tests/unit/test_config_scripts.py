@@ -244,6 +244,8 @@ def test_an_ssh_hub_is_shown_and_not_asked(servers, verify_config):
 
 
 @pytest.mark.parametrize("address, login", [("https://git.example/o/hub", b"me:QQ11WW22"),
+                                            ("https://me@git.example/o/hub", b"me:QQ11WW22"),
+                                            ("https://you@git.example/o/hub", b"you:"),
                                             ("https://you:RR33@git.example/o/hub", b"you:RR33")])
 def test_a_login_in_netrc_is_used_as_git_uses_it(servers, verify_config, monkeypatch, tmp_path, address, login):
     (tmp_path / "netrc").write_text("machine git.example login me password QQ11WW22\ndefault login me password QQ11WW22\n")
