@@ -3,6 +3,7 @@
 GitHub and the aws command are stubs, and the tokens are fake. No request leaves the machine.
 """
 
+import asyncio
 import base64
 import importlib.util
 import io
@@ -317,6 +318,28 @@ def test_a_public_hub_is_checked_with_a_blank_inside_the_token(github, verify_co
     assert "Repository is public and accessible without authentication" in output
     assert "Git repository is accessible (public repository)" in output
     assert_no_part_of("ghp_FAKE FAKEFAKE", output)
+
+
+# ---------- scripts/test_arch_hub.py ----------
+
+@pytest.mark.parametrize("mode, status", [("local", "success"), ("git", "skipped")])
+def test_the_hub_test_passes_with_a_local_hub_and_with_none(monkeypatch, tmp_path, capfd, mode, status):
+    """The save then names no repository."""
+    monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
+    monkeypatch.setattr(Config, "ARCH_HUB_MODE", mode)
+    monkeypatch.setattr(Config, "ARCH_HUB_LOCAL_PATH", str(tmp_path))
+    monkeypatch.setattr(Config, "ARCH_HUB_FILES_DIR", "")
+    monkeypatch.setattr(Config, "ARCH_HUB_BASE_URL", "https://github.com/your-org")  # not set
+    spec = importlib.util.spec_from_file_location("hub_test", os.path.join(ROOT, "scripts", "test_arch_hub.py"))
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+
+    passed = asyncio.run(script.ArchHubTester().test_save_to_arch_hub())
+
+    output = capfd.readouterr().out
+    assert f"Status: {status}" in output
+    assert "Repository: None" in output
+    assert passed
 
 
 # ---------- mise deploy-secrets ----------
