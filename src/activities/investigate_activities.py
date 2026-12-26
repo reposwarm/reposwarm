@@ -1048,13 +1048,15 @@ async def save_to_arch_hub(arch_files: list) -> dict:
             if not git_config_success:
                 raise Exception("Failed to configure git user")
             
-            # Validate GitHub token and log user info
-            token_validation = git_manager.validate_github_token()
+            # Validate GitHub token and log user info. The two checks wait for GitHub (up to 10 s each to
+            # connect and per read), so they run as the git commands do: off the event loop, with heartbeats.
+            token_validation = await _git_job(groups, "github:checking_token", git_manager.validate_github_token)
             if token_validation["status"] == "valid":
                 activity.logger.info(token_validation["message"])
                 
                 # Check repository permissions
-                permission_check = git_manager.check_repository_permissions(repo_url)
+                permission_check = await _git_job(groups, "github:checking_permissions",
+                                                  git_manager.check_repository_permissions, repo_url)
                 if permission_check["status"] == "allowed":
                     activity.logger.info(permission_check["message"])
                 elif permission_check["status"] == "denied":

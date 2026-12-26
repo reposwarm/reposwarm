@@ -531,7 +531,7 @@ def test_a_failed_local_step_of_the_minimal_clone_keeps_gits_reason(tmp_path, mo
 
 async def test_the_hub_save_runs_its_git_in_one_bounded_killable_job(monkeypatch, tmp_path):
     """save_to_arch_hub gives its git manager groups with a deadline of HUB_GIT_JOB_TIMEOUT_SECONDS and
-    runs its clone, git config, add, commit and push through _git_job."""
+    runs its clone, git config, token check, add, commit and push through _git_job."""
     from investigator.core.config import Config
     monkeypatch.setattr(Config, "ARCH_HUB_MODE", "git", raising=False)
     monkeypatch.setattr(Config, "ARCH_HUB_BASE_URL", "https://github.com/o", raising=False)
@@ -571,8 +571,8 @@ async def test_the_hub_save_runs_its_git_in_one_bounded_killable_job(monkeypatch
         await ia.save_to_arch_hub([{"repo_name": "r", "arch_file_content": "x"}])
     deadline = seen["groups"].deadline
     assert before + ia.HUB_GIT_JOB_TIMEOUT_SECONDS <= deadline <= time.monotonic() + ia.HUB_GIT_JOB_TIMEOUT_SECONDS
-    assert ia.HUB_GIT_JOB_TIMEOUT_SECONDS == 540 and jobs == ["git:cloning", "git:configuring", "git:adding_files",
-                                                         "git:committing", "git:pushing"]
+    assert ia.HUB_GIT_JOB_TIMEOUT_SECONDS == 540 and jobs == [
+        "git:cloning", "git:configuring", "github:checking_token", "git:adding_files", "git:committing", "git:pushing"]
 
 
 async def test_the_hub_git_job_heartbeats_while_git_runs():
