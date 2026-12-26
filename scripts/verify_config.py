@@ -266,8 +266,10 @@ class ConfigVerifier:
                 print("✅ Git repository is accessible (public repository)")
             elif git_response.status_code == 401:
                 print("ℹ️ Repository requires authentication")
-                # Test with the login the worker's git uses for this server
-                login = self.git_manager._get_credentials_for_url(git_url)
+                # Test with the login the worker's git uses: the address's own, else the one set for this server
+                login = requests.utils.get_auth_from_url(constructed_url)
+                if not any(login):
+                    login = self.git_manager._get_credentials_for_url(git_url)
                 if not login:
                     print("❌ No login for this server is set")
                     return
