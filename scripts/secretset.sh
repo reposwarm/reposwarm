@@ -135,8 +135,10 @@ set_ssm_parameter() {
         --overwrite 2>&1); then
         print_success "Set $param_name (${value_preview})"
     else
-        # AWS may quote the value in its error
-        print_error "Failed to set $param_name: ${error_output//"$param_value"/***}"
+        if [ "$param_type" = "SecureString" ]; then
+            error_output=${error_output//"$param_value"/***}  # AWS may quote the value in its error
+        fi
+        print_error "Failed to set $param_name: $error_output"
         return 1
     fi
 }

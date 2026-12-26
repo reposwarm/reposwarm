@@ -187,8 +187,9 @@ class ConfigVerifier:
         constructed_url = Config.get_arch_hub_repo_url()
         print(f"Constructed Repository URL: {without_userinfo(constructed_url)}")
 
-        web_url = Config.get_arch_hub_web_url()
-        print(f"Web URL: {without_userinfo(web_url)}")
+        # Without a login in it: it is asked for below, and an error names the address
+        web_url = without_userinfo(Config.get_arch_hub_web_url()).replace('***@', '')
+        print(f"Web URL: {web_url}")
 
         # Test if the repository exists and is accessible
         github_token = os.getenv("GITHUB_TOKEN", "").strip()
@@ -203,7 +204,7 @@ class ConfigVerifier:
 
             # Test API URL instead of web URL
             api_url = f"https://api.github.com/repos{web_url.replace('https://github.com', '')}"
-            print(f"API URL: {without_userinfo(api_url)}")
+            print(f"API URL: {api_url}")
 
             # Test API access first
             api_headers = {
@@ -252,15 +253,12 @@ class ConfigVerifier:
         # Test the git URL format
         try:
             print("\nTesting git URL format...")
-            git_url = constructed_url
-            if not git_url.endswith('.git'):
-                git_url += '.git'
-
-            print(f"Git URL to test: {without_userinfo(git_url)}")
+            git_url = f"{web_url}.git"
+            print(f"Git URL to test: {git_url}")
 
             # Try to access the git repository via HTTP (without auth for basic connectivity)
-            test_url = git_url.removesuffix('.git') + '/info/refs?service=git-upload-pack'
-            print(f"Testing git service: {without_userinfo(test_url)}")
+            test_url = web_url + '/info/refs?service=git-upload-pack'
+            print(f"Testing git service: {test_url}")
 
             # Test without auth first to see if repo is public
             git_response = requests.get(test_url, timeout=10)
