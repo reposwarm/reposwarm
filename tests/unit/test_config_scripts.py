@@ -35,7 +35,8 @@ def github(monkeypatch):
     logins = {"https://api.github.com/user": f"token {TOKEN}",
               "https://api.github.com/repos/acme/design-digit": f"token {TOKEN}",
               "https://github.com/acme/design-digit/info/refs?service=git-upload-pack":
-                  _basic_auth_str("x-access-token", TOKEN)}  # what the worker's git sends
+                  _basic_auth_str("x-access-token", TOKEN),  # what the worker's git sends
+              "https://git.example/acme/hub/info/refs?service=git-upload-pack": _basic_auth_str("me", "QQ11WW22")}
 
     def send(adapter, request, **kwargs):
         login = request.headers.get("Authorization")
@@ -114,6 +115,12 @@ def test_a_token_in_the_hub_address_is_not_shown_when_github_is_down(github, ver
 def test_a_private_hub_with_a_login_in_its_address_is_not_called_public(github, verify_config):
     output = verify_config(f"https://x-access-token:{TOKEN}@github.com/acme/design-digit")
     assert "Git repository is accessible with authentication" in output
+
+
+def test_the_login_in_the_address_of_an_own_server_is_used(github, verify_config):
+    output = verify_config("https://me:QQ11WW22@git.example/acme/hub")
+    assert "Git repository is accessible with authentication" in output
+    assert_no_part_of("QQ11WW22", output)
 
 
 def test_a_damaged_token_is_named_and_not_shown(github, verify_config, monkeypatch):
