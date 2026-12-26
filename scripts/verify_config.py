@@ -315,8 +315,10 @@ class ConfigVerifier:
         """The login in the hub's address, or in ~/.netrc; without a password in the address, also the one set for its server."""
         if hub.login and hub.login[1]:
             return [hub.login]
-        first = hub.login or requests.utils.get_netrc_auth(hub.url)
-        logins = [first, self.git_manager._get_credentials_for_url(hub.url)]
+        netrc_login = requests.utils.get_netrc_auth(hub.url)
+        if hub.login and netrc_login and os.fsencode(netrc_login[0]) != hub.login[0]:
+            netrc_login = None  # it is for another user
+        logins = [netrc_login or hub.login, self.git_manager._get_credentials_for_url(hub.url)]
         return [tuple(os.fsencode(part) for part in login) for login in logins if login]
 
     def _redirect_target(self, url: str, location: str) -> str:
