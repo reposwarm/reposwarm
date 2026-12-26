@@ -75,7 +75,7 @@ class ArchHubTester:
             print(f"Status: {result.get('status')}")
             print(f"Message: {result.get('message')}")
             print(f"Files saved: {len(result.get('files_saved', []))}")
-            print(f"Repository: {shown_address(result.get('repository'))}")
+            print(f"Repository: {shown_address(result.get('repository') or 'None')}")
 
             if result.get('files_saved'):
                 print("Files saved:")
