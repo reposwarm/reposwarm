@@ -48,7 +48,8 @@ def github(monkeypatch):
 
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
     monkeypatch.setenv("NETRC", os.devnull)
-    monkeypatch.delenv("GIT_USER_EMAIL", raising=False)
+    for name in ("GIT_USER_EMAIL", "GITLAB_HOST", "GITLAB_TOKEN", "BITBUCKET_HOST"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
     monkeypatch.setenv("DEFAULT_REPO_URL", "https://git.example/o/r")
     return seen
@@ -98,6 +99,23 @@ def test_a_token_in_a_repo_address_is_not_shown(github, verify_config, monkeypat
     assert_no_part_of(TOKEN, output)
 
 
+@pytest.mark.parametrize("login", [f"x-access-token:{TOKEN}", f"me:12#{TOKEN}"])
+def test_a_token_in_the_hub_address_is_not_shown_when_github_is_down(github, verify_config, monkeypatch, login):
+    """The error of requests names the address it asked for."""
+    def no_server(adapter, request, **kwargs):
+        raise requests.ConnectionError(f"no answer from {request.url}")
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", no_server)
+    output = verify_config(f"https://{login}@github.com/acme/design-digit")
+    assert "Failed to test git URL: no answer from https://github.com/acme/design-digit/info/refs" in output
+    assert_no_part_of(TOKEN, output)
+
+
+def test_a_private_hub_with_a_login_in_its_address_is_not_called_public(github, verify_config):
+    output = verify_config(f"https://x-access-token:{TOKEN}@github.com/acme/design-digit")
+    assert "Git repository is accessible with authentication" in output
+
+
 def test_a_damaged_token_is_named_and_not_shown(github, verify_config, monkeypatch):
     """requests refuses a line break inside a header, and quotes the header in its error."""
     monkeypatch.setenv("GITHUB_TOKEN", f"{TOKEN}\n{TOKEN}")
@@ -109,7 +127,7 @@ def test_a_damaged_token_is_named_and_not_shown(github, verify_config, monkeypat
 
 # ---------- mise deploy-secrets ----------
 
-SECRETS = {"TEMPORAL_API_KEY": "QQ11WW22EE33", "ANTHROPIC_API_KEY": "RR44TT55YY66ZZ", "GITHUB_TOKEN": TOKEN}
+SECRETS = {"TEMPORAL_API_KEY": "QQ11WW22EE33", "ANTHROPIC_API_KEY": r'RR44$TT 55*YY&66"\ZZ', "GITHUB_TOKEN": TOKEN}
 
 
 @pytest.mark.parametrize("answer", ["exit 0", 'echo "Value $8 is not valid" >&2; exit 1'])
