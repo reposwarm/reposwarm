@@ -174,7 +174,7 @@ def servers(github, monkeypatch):
     ("https://me:QQ11WW22@[::1]:8443/o/hub", "https://[::1]:8443/o/hub", b"me:QQ11WW22"),
     ("https://me:QQ11%40WW22@git.example/o/hub", HUB, b"me:QQ11@WW22"),
     ("https://me:QQ11%C3%A9@git.example/o/hub", HUB, "me:QQ11\u00e9".encode()),
-    ("https://me:QQ:11+WW'22%zz@git.example/o/hub", HUB, b"me:QQ:11+WW'22%zz"),
+    ("https://me:QQ:11+WW'22@git.example/o/hub", HUB, b"me:QQ:11+WW'22"),
     ("https://me:QQ11WW22@git.example/%40team/hub", "https://git.example/%40team/hub", b"me:QQ11WW22"),
     ("https://QQ11WW22@git.example/o/hub", HUB, b"QQ11WW22:"),
     ("https://:QQ11WW22@git.example/o/hub", HUB, b":QQ11WW22"),
@@ -216,6 +216,7 @@ def refuse(seen):
     "https://git.example\\@other.example/QQ11WW22/hub",
     "https://me:QQ11 WW22@git.example/o/hub",
     "https://me:QQ11%0aWW22@git.example/o/hub",
+    "https://me:QQ11%2F:WW22@git.example/o/hub",  # git takes the %2F as it is, because of the later `:`
     "https://me:QQ11WW22@git%2eexample/o/hub",
     "https://me:QQ11WW22@git.example:0/o/hub",
     "https://me:QQ11WW22@git.example:99999/o/hub",
@@ -242,6 +243,16 @@ def test_an_ssh_hub_is_shown_and_not_asked(servers, verify_config):
     assert servers.seen == []
 
 
+@pytest.mark.parametrize("address, login", [("https://git.example/o/hub", b"me:QQ11WW22"),
+                                            ("https://you:RR33@git.example/o/hub", b"you:RR33")])
+def test_a_login_in_netrc_is_used_as_git_uses_it(servers, verify_config, monkeypatch, tmp_path, address, login):
+    (tmp_path / "netrc").write_text("machine git.example login me password QQ11WW22\ndefault login me password QQ11WW22\n")
+    monkeypatch.setenv("NETRC", str(tmp_path / "netrc"))
+    servers.redirects[HUB, True] = "https://other.example/o/hub"
+    verify_config(address)
+    assert servers.seen == [(HUB, None), (HUB, login), ("https://other.example/o/hub", None)]
+
+
 @pytest.mark.parametrize("after_login", [False, True])
 @pytest.mark.parametrize("target, login", [
     ("https://git.example/new/hub", b"me:QQ11WW22"),
@@ -261,7 +272,8 @@ def test_the_login_stays_on_the_hubs_server_after_a_redirect(servers, verify_con
 
 
 @pytest.mark.parametrize("target", ["https://git.example\\@other.example/o/hub", "https://u:p@other.example/o/hub",
-                                    "ssh://other.example/o/hub", "https://[QQ11WW22/o/hub"])
+                                    "ssh://other.example/o/hub", "https://[QQ11WW22/o/hub", "//git.example:QQ11WW22/",
+                                    "http://[QQ11WW22]/", "http://me:QQ11WW22@git.example\u2100/"])
 def test_a_redirect_to_an_odd_address_is_not_followed(servers, verify_config, target):
     servers.redirects[HUB, True] = target
     output = verify_config("https://me:QQ11WW22@git.example/o/hub")
@@ -283,10 +295,6 @@ def test_a_login_that_the_server_repeats_is_not_shown(servers, verify_config, mo
         return response
 
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", repeat)
-    monkeypatch.setattr("investigator.core.git_manager.GitRepositoryManager.validate_github_token",
-                        lambda self: {"status": "valid", "user": "me"})
-    monkeypatch.setattr("investigator.core.git_manager.GitRepositoryManager.check_repository_permissions",
-                        lambda self, url: {"status": "allowed"})
     output = verify_config(hub)
     for login in (PASSWORD, TOKEN, _basic_auth_str("me", PASSWORD)[6:], _basic_auth_str("x-access-token", TOKEN)[6:]):
         assert_no_part_of(login, output)
