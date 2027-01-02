@@ -116,6 +116,14 @@ def test_a_user_name_in_the_secret_is_kept(monkeypatch, name, url, value):
     assert f"username=deploy\npassword={TOKEN}\n" in git_credential_fill(url).stdout
 
 
+@every_provider
+def test_an_empty_user_name_in_the_secret_does_not_stop_git(monkeypatch, name, url):
+    monkeypatch.setenv("BITBUCKET_USERNAME", "me")
+    monkeypatch.setenv("CODECOMMIT_USERNAME", "me")
+    monkeypatch.setenv(name, f"{TOKEN}\nusername=")
+    git_credential_fill(url)  # no login, so a public repo is cloned without one
+
+
 def test_only_a_line_break_ends_a_line(monkeypatch):
     monkeypatch.setenv("GITLAB_TOKEN", "a\x0bb\x0cc\x85d\u2028e")
     assert "password=a\x0bb\x0cc\x85d\u2028e\n" in git_credential_fill("https://gitlab.com/o/r").stdout
