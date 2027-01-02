@@ -343,6 +343,10 @@ class ConfigVerifier:
         try:
             claude_model = self.config.CLAUDE_MODEL  # ANTHROPIC_MODEL, then CLAUDE_MODEL, then the default
             Config.validate_claude_model(claude_model)
+            if self._uses_bedrock():
+                from model_ids import bedrock_region, resolve_model_id
+                resolve_model_id(claude_model, True, region=bedrock_region(),  # raises when the region lacks the model
+                                 via_proxy=bool(os.getenv('ANTHROPIC_BASE_URL')))
             self._add_success(f"Claude model: {claude_model}")
             return "✅", "Model", claude_model, "Valid"
         except ValueError as e:
@@ -360,9 +364,14 @@ class ConfigVerifier:
             self._add_error(f"Invalid max tokens: {e}")
             return "❌", "Max Tokens", str(e), "Invalid"
 
+    @staticmethod
+    def _uses_bedrock() -> bool:
+        """The worker's own rule (src/worker.py)."""
+        return os.getenv('CLAUDE_PROVIDER') == 'bedrock' or os.getenv('CLAUDE_CODE_USE_BEDROCK') == '1'
+
     def _check_claude_api_key(self) -> Tuple[str, str, str, str]:
-        """Check the Anthropic API key, or on Bedrock the AWS login, by the worker's own rule (src/worker.py)."""
-        if os.getenv('CLAUDE_PROVIDER') == 'bedrock' or os.getenv('CLAUDE_CODE_USE_BEDROCK') == '1':
+        """Check the Anthropic API key, or on Bedrock the AWS login."""
+        if self._uses_bedrock():
             return self._check_bedrock_login()
         api_key = os.getenv('ANTHROPIC_API_KEY')
         if api_key:
@@ -380,12 +389,13 @@ class ConfigVerifier:
 
         region = bedrock_region()
         if not region:
-            self._add_error("AWS_REGION is set but empty: Bedrock has no region")
-            return "❌", "Bedrock", "NO REGION", "AWS_REGION is empty"
+            self._add_error("The AWS region is set but empty (AWS_REGION, else AWS_DEFAULT_REGION)")
+            return "❌", "Bedrock", "NO REGION", "Empty"
         try:
             identity = boto3.client('sts', config=FIVE_TRIES_CONFIG).get_caller_identity()
         except Exception as e:
-            self._add_error(f"AWS credentials not available (needed for Bedrock): {e}")
+            # Not its text: that may quote a session token
+            self._add_error(f"AWS credentials not available (needed for Bedrock): {type(e).__name__}")
             return "❌", "Bedrock", "NO AWS LOGIN", "Not available"
         self._add_success(f"Bedrock in {region}, AWS identity: {identity.get('Arn', 'unknown')}")
         return "✅", "Bedrock", region, "AWS login works"
