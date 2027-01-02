@@ -1,6 +1,7 @@
 """scripts/verify_config.py checks a private hub (AUD-CORE-28), and no script shows a part of a token (AUD-CORE-27).
+It needs no Anthropic key on Bedrock (AUD-CORE-30).
 
-GitHub and the aws command are stubs, and the tokens are fake. No request leaves the machine.
+GitHub, AWS and the aws command are stubs, and the tokens are fake. No request leaves the machine.
 """
 
 import asyncio
@@ -12,8 +13,10 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+import boto3
 import pytest
 import requests
+from botocore.exceptions import NoCredentialsError
 from requests.auth import _basic_auth_str
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -61,7 +64,7 @@ def github(monkeypatch):
 
 @pytest.fixture
 def verify_config(monkeypatch, capfd):
-    """Runs the script for a hub address and returns all it prints."""
+    """Runs the script for a hub address and returns all it prints. run.passed: it found no error."""
     def run(hub):
         monkeypatch.setenv("ARCH_HUB_BASE_URL", hub)
         monkeypatch.setattr(Config, "ARCH_HUB_BASE_URL", hub)
@@ -70,9 +73,73 @@ def verify_config(monkeypatch, capfd):
         spec.loader.exec_module(script)
         verifier = script.ConfigVerifier()
         verifier.console = None  # plain text: a rich table cuts long values
-        verifier.verify()
+        run.passed = verifier.verify()
         return "".join(capfd.readouterr())
     return run
+
+
+@pytest.fixture
+def aws(monkeypatch):
+    """AWS with a login that works, and no provider chosen yet. aws.error: what the login check raises."""
+    def get_caller_identity():
+        if answer.error:
+            raise answer.error
+        return {"Arn": "arn:aws:iam::123456789012:role/worker"}
+
+    answer = SimpleNamespace(error=None)
+    monkeypatch.setattr(boto3, "client", lambda *args, **kwargs: SimpleNamespace(get_caller_identity=get_caller_identity))
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_PROVIDER", "CLAUDE_CODE_USE_BEDROCK"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    return answer
+
+
+GITHUB_HUB = "https://github.com/acme/design-digit"
+on_bedrock = pytest.mark.parametrize("name, value", [("CLAUDE_CODE_USE_BEDROCK", "1"), ("CLAUDE_PROVIDER", "bedrock")])
+
+
+@on_bedrock
+def test_bedrock_passes_without_an_anthropic_key(github, aws, verify_config, monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    output = verify_config(GITHUB_HUB)
+    assert verify_config.passed, output
+
+
+@on_bedrock
+def test_bedrock_without_an_aws_login_fails(github, aws, verify_config, monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    aws.error = NoCredentialsError()
+    output = verify_config(GITHUB_HUB)
+    assert not verify_config.passed
+    assert "AWS credentials not available" in output and "ANTHROPIC_API_KEY" not in output
+
+
+def test_bedrock_without_a_region_fails(github, aws, verify_config, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    monkeypatch.setenv("AWS_REGION", "")
+    output = verify_config(GITHUB_HUB)
+    assert not verify_config.passed
+    assert "AWS_REGION is set but empty" in output
+
+
+def test_bedrock_with_an_unknown_model_fails(github, aws, verify_config, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    monkeypatch.setattr(Config, "CLAUDE_MODEL", "us.anthropic.claude-nonsense")
+    output = verify_config(GITHUB_HUB)
+    assert not verify_config.passed
+    assert "Invalid Claude model" in output
+
+
+@pytest.mark.parametrize("name, value", [("CLAUDE_CODE_USE_BEDROCK", "0"), ("CLAUDE_CODE_USE_BEDROCK", "true"),
+                                         ("CLAUDE_PROVIDER", "anthropic")])
+def test_without_bedrock_the_anthropic_key_is_needed(github, aws, verify_config, monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    output = verify_config(GITHUB_HUB)
+    assert not verify_config.passed
+    assert "ANTHROPIC_API_KEY not found" in output
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake")
+    output = verify_config(GITHUB_HUB)
+    assert verify_config.passed, output
 
 
 @pytest.mark.parametrize("hub", ["https://github.com/acme/design-digit", "https://github.com/acme/design-digit.git"])
