@@ -370,7 +370,7 @@ class ConfigVerifier:
         return os.getenv('CLAUDE_PROVIDER') == 'bedrock' or os.getenv('CLAUDE_CODE_USE_BEDROCK') == '1'
 
     def _check_claude_api_key(self) -> Tuple[str, str, str, str]:
-        """Check the Anthropic API key, or on Bedrock the AWS login."""
+        """Check the Anthropic API key, or on Bedrock the login used there."""
         if self._uses_bedrock():
             return self._check_bedrock_login()
         api_key = os.getenv('ANTHROPIC_API_KEY')
@@ -382,7 +382,7 @@ class ConfigVerifier:
             return "❌", "API Key", "MISSING", "Not set"
 
     def _check_bedrock_login(self) -> Tuple[str, str, str, str]:
-        """Check what Bedrock needs in place of an Anthropic key: a region and an AWS login."""
+        """Check what Bedrock needs in place of an Anthropic key: a region, and a Bedrock API key or an AWS login."""
         import boto3
         from model_ids import bedrock_region
         from utils.dynamodb_client import FIVE_TRIES_CONFIG
@@ -391,6 +391,13 @@ class ConfigVerifier:
         if not region:
             self._add_error("The AWS region is set but empty (AWS_REGION, else AWS_DEFAULT_REGION)")
             return "❌", "Bedrock", "NO REGION", "Empty"
+        bedrock_key = os.getenv('AWS_BEARER_TOKEN_BEDROCK')
+        if bedrock_key is not None:  # the Anthropic library then uses no other login, even when the key is empty
+            if bedrock_key.split() != [bedrock_key]:
+                self._add_error("AWS_BEARER_TOKEN_BEDROCK is empty or has a space or line break - set it again, or unset it")
+                return "❌", "Bedrock", "BAD API KEY", "Not usable"
+            self._add_success(f"Bedrock in {region}, Bedrock API key found (not tried)")
+            return "✅", "Bedrock", region, "API key present"
         try:
             identity = boto3.client('sts', config=FIVE_TRIES_CONFIG).get_caller_identity()
         except Exception as e:
