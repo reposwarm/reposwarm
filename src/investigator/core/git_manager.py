@@ -10,6 +10,7 @@ import time
 from urllib.parse import urlparse, urlunparse
 from .utils import Utils
 from utils.git_process import _GitGroups, _run_git
+from utils.git_secret import git_login
 from utils.log_safety import without_userinfo
 
 # A clone command alone (the clone activity's job deadline may cut it shorter): under the
@@ -120,16 +121,15 @@ class GitRepositoryManager:
         self.logger = logger
         # The clone commands run in these groups (a clone job's), so its caller can kill them.
         self.git_groups = git_groups or _GitGroups()
-        # Without the line break a secret made from a file ends in: the HTTP libraries refuse a
-        # header with one, and their error text quotes the token.
-        self.github_token = (os.getenv('GITHUB_TOKEN') or '').strip() or None
-        self.codecommit_username = os.getenv('CODECOMMIT_USERNAME')
-        self.codecommit_password = os.getenv('CODECOMMIT_PASSWORD')
+        self.github_username, self.github_token = git_login('GITHUB_TOKEN', 'x-access-token')
+        self.codecommit_username, self.codecommit_password = git_login(
+            'CODECOMMIT_PASSWORD', os.getenv('CODECOMMIT_USERNAME'))
 
-        self.gitlab_token = (os.getenv('GITLAB_TOKEN') or '').strip() or None
-        self.bitbucket_username = (os.getenv('BITBUCKET_USERNAME') or '').strip() or None
-        self.bitbucket_app_password = (os.getenv('BITBUCKET_APP_PASSWORD') or '').strip() or None
-        self.azure_devops_pat = (os.getenv('AZURE_DEVOPS_PAT') or '').strip() or None
+        self.gitlab_username, self.gitlab_token = git_login('GITLAB_TOKEN', 'oauth2')
+        self.bitbucket_username, self.bitbucket_app_password = git_login(
+            'BITBUCKET_APP_PASSWORD', os.getenv('BITBUCKET_USERNAME'))
+        # Azure ignores the user name of a PAT, but git sends nothing with an empty one.
+        self.azure_devops_username, self.azure_devops_pat = git_login('AZURE_DEVOPS_PAT', 'pat')
         # Self-hosted GitLab / Bitbucket: the exact host that may get the token.
         self.gitlab_host = (os.getenv('GITLAB_HOST') or '').strip().lower().rstrip('.') or None
         self.bitbucket_host = (os.getenv('BITBUCKET_HOST') or '').strip().lower().rstrip('.') or None
@@ -202,10 +202,14 @@ class GitRepositoryManager:
         return self._provider_for_url(url) == 'azure'
 
     def _sanitize_url_for_logging(self, url: str) -> str:
-        """The URL with its userinfo replaced by `***` (utils.log_safety, the one rule) and the GitHub token hidden."""
-        url = without_userinfo(url) if url else url
-        if self.github_token and url and self.github_token in url:
-            return url.replace(self.github_token, '***HIDDEN***')
+        """The URL with its userinfo replaced by `***` (utils.log_safety, the one rule) and every git token hidden."""
+        if not url:
+            return url
+        url = without_userinfo(url)
+        for token in (self.github_token, self.gitlab_token, self.bitbucket_app_password,
+                      self.azure_devops_pat, self.codecommit_password):
+            if token:
+                url = url.replace(token, '***HIDDEN***')
         return url
     
 
@@ -275,18 +279,17 @@ class GitRepositoryManager:
             if self.codecommit_username and self.codecommit_password:
                 return (self.codecommit_username, self.codecommit_password)
         elif provider == 'github':
-            if self.github_token:
-                return ('x-access-token', self.github_token)
+            if self.github_username and self.github_token:
+                return (self.github_username, self.github_token)
         elif provider == 'gitlab':
-            if self.gitlab_token:
-                return ('oauth2', self.gitlab_token)
+            if self.gitlab_username and self.gitlab_token:
+                return (self.gitlab_username, self.gitlab_token)
         elif provider == 'bitbucket':
             if self.bitbucket_username and self.bitbucket_app_password:
                 return (self.bitbucket_username, self.bitbucket_app_password)
         elif provider == 'azure':
-            if self.azure_devops_pat:
-                # Azure ignores the user name of a PAT, but git sends nothing with an empty one.
-                return ('pat', self.azure_devops_pat)
+            if self.azure_devops_username and self.azure_devops_pat:
+                return (self.azure_devops_username, self.azure_devops_pat)
         return None
 
     def _git_auth_env(self, repo_url: str) -> dict:
