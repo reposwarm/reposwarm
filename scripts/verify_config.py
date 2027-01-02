@@ -361,7 +361,9 @@ class ConfigVerifier:
             return "❌", "Max Tokens", str(e), "Invalid"
 
     def _check_claude_api_key(self) -> Tuple[str, str, str, str]:
-        """Check Claude API key presence."""
+        """Check the Anthropic API key, or on Bedrock the AWS login, by the worker's own rule (src/worker.py)."""
+        if os.getenv('CLAUDE_PROVIDER') == 'bedrock' or os.getenv('CLAUDE_CODE_USE_BEDROCK') == '1':
+            return self._check_bedrock_login()
         api_key = os.getenv('ANTHROPIC_API_KEY')
         if api_key:
             self._add_success("Anthropic API key found")
@@ -369,6 +371,24 @@ class ConfigVerifier:
         else:
             self._add_error("ANTHROPIC_API_KEY not found")
             return "❌", "API Key", "MISSING", "Not set"
+
+    def _check_bedrock_login(self) -> Tuple[str, str, str, str]:
+        """Check what Bedrock needs in place of an Anthropic key: a region and an AWS login."""
+        import boto3
+        from model_ids import bedrock_region
+        from utils.dynamodb_client import FIVE_TRIES_CONFIG
+
+        region = bedrock_region()
+        if not region:
+            self._add_error("AWS_REGION is set but empty: Bedrock has no region")
+            return "❌", "Bedrock", "NO REGION", "AWS_REGION is empty"
+        try:
+            identity = boto3.client('sts', config=FIVE_TRIES_CONFIG).get_caller_identity()
+        except Exception as e:
+            self._add_error(f"AWS credentials not available (needed for Bedrock): {e}")
+            return "❌", "Bedrock", "NO AWS LOGIN", "Not available"
+        self._add_success(f"Bedrock in {region}, AWS identity: {identity.get('Arn', 'unknown')}")
+        return "✅", "Bedrock", region, "AWS login works"
 
     def _check_analysis_file(self) -> Tuple[str, str, str, str]:
         """Check analysis file configuration."""
