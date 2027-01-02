@@ -114,12 +114,32 @@ def test_bedrock_without_an_aws_login_fails(github, aws, verify_config, monkeypa
     assert "AWS credentials not available" in output and "ANTHROPIC_API_KEY" not in output
 
 
-def test_bedrock_without_a_region_fails(github, aws, verify_config, monkeypatch):
+def test_an_aws_error_that_quotes_a_secret_is_not_shown(github, aws, verify_config, monkeypatch):
     monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
-    monkeypatch.setenv("AWS_REGION", "")
+    aws.error = ValueError("Invalid header value b'QQ11WW22EE33\\n'")  # a session token with a line break
     output = verify_config(GITHUB_HUB)
     assert not verify_config.passed
-    assert "AWS_REGION is set but empty" in output
+    assert "AWS credentials not available" in output
+    assert_no_part_of("QQ11WW22EE33", output)
+
+
+@pytest.mark.parametrize("name", ["AWS_REGION", "AWS_DEFAULT_REGION"])
+def test_bedrock_without_a_region_fails(github, aws, verify_config, monkeypatch, name):
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    monkeypatch.delenv("AWS_REGION")
+    monkeypatch.setenv(name, "")
+    output = verify_config(GITHUB_HUB)
+    assert not verify_config.passed
+    assert "The AWS region is set but empty" in output
+
+
+def test_bedrock_with_a_model_its_region_does_not_have_fails(github, aws, verify_config, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    monkeypatch.setenv("AWS_REGION", "eu-west-1")
+    monkeypatch.setattr(Config, "CLAUDE_MODEL", "claude-opus-4-1-20250805")
+    output = verify_config(GITHUB_HUB)
+    assert not verify_config.passed
+    assert "Invalid Claude model" in output
 
 
 def test_bedrock_with_an_unknown_model_fails(github, aws, verify_config, monkeypatch):
