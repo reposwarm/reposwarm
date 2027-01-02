@@ -393,8 +393,9 @@ class ConfigVerifier:
             return "❌", "Bedrock", "NO REGION", "Empty"
         bedrock_key = os.getenv('AWS_BEARER_TOKEN_BEDROCK')
         if bedrock_key is not None:  # the Anthropic library then uses no other login, even when the key is empty
-            if bedrock_key.split() != [bedrock_key]:
-                self._add_error("AWS_BEARER_TOKEN_BEDROCK is empty or has a space or line break - set it again, or unset it")
+            if bedrock_key.split() != [bedrock_key] or not bedrock_key.isascii():
+                self._add_error("AWS_BEARER_TOKEN_BEDROCK is empty or damaged (a space, a line break or a letter "
+                                "that is not ASCII) - set it again, or unset it")
                 return "❌", "Bedrock", "BAD API KEY", "Not usable"
             self._add_success(f"Bedrock in {region}, Bedrock API key found (not tried)")
             return "✅", "Bedrock", region, "API key present"
