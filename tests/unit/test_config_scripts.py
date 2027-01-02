@@ -80,14 +80,21 @@ def verify_config(monkeypatch, capfd):
 
 @pytest.fixture
 def aws(monkeypatch):
-    """AWS with a login that works, and no provider chosen yet. aws.error: what the login check raises."""
+    """AWS with a login that works, and no provider chosen yet.
+
+    aws.error: what the login check raises. aws.region: the region the login client was given.
+    """
     def get_caller_identity():
         if answer.error:
             raise answer.error
         return {"Arn": "arn:aws:iam::123456789012:role/worker"}
 
-    answer = SimpleNamespace(error=None)
-    monkeypatch.setattr(boto3, "client", lambda *args, **kwargs: SimpleNamespace(get_caller_identity=get_caller_identity))
+    def client(service, region_name=None, config=None):
+        answer.region = region_name
+        return SimpleNamespace(get_caller_identity=get_caller_identity)
+
+    answer = SimpleNamespace(error=None, region=None)
+    monkeypatch.setattr(boto3, "client", client)
     for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "AWS_BEARER_TOKEN_BEDROCK", "CLAUDE_PROVIDER",
                  "CLAUDE_CODE_USE_BEDROCK"):
         monkeypatch.delenv(name, raising=False)
@@ -194,6 +201,21 @@ def test_bedrock_without_a_region_fails(github, aws, verify_config, monkeypatch,
     output = verify_config(GITHUB_HUB)
     assert not verify_config.passed
     assert "The AWS region is set but empty" in output
+
+
+@pytest.mark.parametrize("region, default_region", [("us-east-1", ""), ("us-gov-west-1", None)])
+def test_the_aws_login_is_checked_in_the_region_bedrock_uses(github, aws, verify_config, monkeypatch, region,
+                                                            default_region):
+    """boto3 alone reads only AWS_DEFAULT_REGION, and a GovCloud login works only in GovCloud."""
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    monkeypatch.setenv("AWS_REGION", region)
+    if default_region is None:
+        monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+    else:
+        monkeypatch.setenv("AWS_DEFAULT_REGION", default_region)
+    output = verify_config(GITHUB_HUB)
+    assert verify_config.passed, output
+    assert aws.region == region
 
 
 def test_bedrock_with_a_model_its_region_does_not_have_fails(github, aws, verify_config, monkeypatch):
