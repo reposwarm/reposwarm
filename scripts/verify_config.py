@@ -400,7 +400,7 @@ class ConfigVerifier:
             self._add_success(f"Bedrock in {region}, Bedrock API key found (not tried)")
             return "✅", "Bedrock", region, "API key present"
         try:
-            identity = boto3.client('sts', config=FIVE_TRIES_CONFIG).get_caller_identity()
+            identity = boto3.client('sts', region_name=region, config=FIVE_TRIES_CONFIG).get_caller_identity()
         except Exception as e:
             # Not its text: that may quote a session token
             self._add_error(f"AWS credentials not available (needed for Bedrock): {type(e).__name__}")
