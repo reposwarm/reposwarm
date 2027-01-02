@@ -220,7 +220,7 @@ For local development without the API, edit `prompts/repos.json` directly. With 
 
 ### Worker Settings
 
-- `WORKER_SHUTDOWN_GRACE_SECONDS` (default `30`, kept within 0 to 50): on SIGTERM or SIGINT (`docker stop`, a rolling deploy) the worker stops taking new work and gives the steps in flight this many seconds to finish. Steps still running after that are cancelled, and Temporal retries them on another worker.
+- `WORKER_SHUTDOWN_GRACE_SECONDS` (default `30`, kept within 0 to 50): on SIGTERM or SIGINT (a stop, a rolling deploy) the worker stops taking new work and gives the steps in flight this many seconds to finish. Steps still running after that are cancelled, and Temporal retries them on another worker. Stop a worker you started with `docker run` with `docker stop -t 120 <container>`: without `-t`, Docker kills it after 10 seconds.
 - `TEMPORAL_IDENTITY`: the name the worker shows under in Temporal. Unset or empty, each worker process gets its own: `investigate-worker-<hostname>-<pid>-<6 random hex>`.
 
 The image runs the worker under `tini`, so the stop signal reaches it and leftover git processes are cleaned up.
