@@ -88,7 +88,8 @@ def aws(monkeypatch):
 
     answer = SimpleNamespace(error=None)
     monkeypatch.setattr(boto3, "client", lambda *args, **kwargs: SimpleNamespace(get_caller_identity=get_caller_identity))
-    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_PROVIDER", "CLAUDE_CODE_USE_BEDROCK"):
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "AWS_BEARER_TOKEN_BEDROCK", "CLAUDE_PROVIDER",
+                 "CLAUDE_CODE_USE_BEDROCK"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AWS_REGION", "us-east-1")
     return answer
@@ -112,6 +113,57 @@ def test_bedrock_without_an_aws_login_fails(github, aws, verify_config, monkeypa
     output = verify_config(GITHUB_HUB)
     assert not verify_config.passed
     assert "AWS credentials not available" in output and "ANTHROPIC_API_KEY" not in output
+
+
+BEDROCK_KEY = "QQ11WW22EE33"
+
+
+@on_bedrock
+@pytest.mark.parametrize("anthropic_key", [None, "your-api-key-here"])  # the text env.example ships
+def test_bedrock_passes_with_a_bedrock_api_key_as_the_only_login(github, aws, verify_config, monkeypatch, name, value,
+                                                                 anthropic_key):
+    monkeypatch.setenv(name, value)
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", BEDROCK_KEY)
+    if anthropic_key:
+        monkeypatch.setenv("ANTHROPIC_API_KEY", anthropic_key)
+    aws.error = NoCredentialsError()
+    output = verify_config(GITHUB_HUB)
+    assert verify_config.passed, output
+    assert_no_part_of(BEDROCK_KEY, output)
+
+
+@pytest.mark.parametrize("region, model, message", [
+    ("", "claude-sonnet-5-5", "The AWS region is set but empty"),
+    ("eu-west-1", "claude-opus-4-1-20250805", "Invalid Claude model"),
+])
+def test_a_bedrock_api_key_does_not_hide_a_wrong_region_or_model(github, aws, verify_config, monkeypatch, region, model,
+                                                                 message):
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", BEDROCK_KEY)
+    monkeypatch.setenv("AWS_REGION", region)
+    monkeypatch.setattr(Config, "CLAUDE_MODEL", model)
+    output = verify_config(GITHUB_HUB)
+    assert not verify_config.passed
+    assert message in output
+    assert_no_part_of(BEDROCK_KEY, output)
+
+
+@pytest.mark.parametrize("key", ["", " ", BEDROCK_KEY + "\n", BEDROCK_KEY + "\n" + BEDROCK_KEY])
+def test_a_bedrock_api_key_that_cannot_be_sent_fails(github, aws, verify_config, monkeypatch, key):
+    """Also when the AWS login works: the Anthropic library prefers the key, even an empty one."""
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", key)
+    output = verify_config(GITHUB_HUB)
+    assert not verify_config.passed
+    assert "AWS_BEARER_TOKEN_BEDROCK is empty or has a space or line break" in output
+    assert_no_part_of(BEDROCK_KEY, output)
+
+
+def test_without_bedrock_a_bedrock_api_key_is_no_login(github, aws, verify_config, monkeypatch):
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", BEDROCK_KEY)
+    output = verify_config(GITHUB_HUB)
+    assert not verify_config.passed
+    assert "ANTHROPIC_API_KEY not found" in output
 
 
 def test_an_aws_error_that_quotes_a_secret_is_not_shown(github, aws, verify_config, monkeypatch):
