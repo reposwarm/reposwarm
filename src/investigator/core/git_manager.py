@@ -279,16 +279,16 @@ class GitRepositoryManager:
             if self.codecommit_username and self.codecommit_password:
                 return (self.codecommit_username, self.codecommit_password)
         elif provider == 'github':
-            if self.github_token:
+            if self.github_username and self.github_token:
                 return (self.github_username, self.github_token)
         elif provider == 'gitlab':
-            if self.gitlab_token:
+            if self.gitlab_username and self.gitlab_token:
                 return (self.gitlab_username, self.gitlab_token)
         elif provider == 'bitbucket':
             if self.bitbucket_username and self.bitbucket_app_password:
                 return (self.bitbucket_username, self.bitbucket_app_password)
         elif provider == 'azure':
-            if self.azure_devops_pat:
+            if self.azure_devops_username and self.azure_devops_pat:
                 return (self.azure_devops_username, self.azure_devops_pat)
         return None
 
