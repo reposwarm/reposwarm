@@ -87,12 +87,16 @@ def test_the_hub_checks_work_and_do_not_show_the_github_token(monkeypatch, githu
     assert github == [f"token {TOKEN}"] * 2
 
 
+every_provider = pytest.mark.parametrize("name, url", [
+    ("GITHUB_TOKEN", "https://github.com/o/r"),
+    ("GITLAB_TOKEN", "https://gitlab.com/o/r"),
+    ("BITBUCKET_APP_PASSWORD", "https://bitbucket.org/o/r"),
+    ("AZURE_DEVOPS_PAT", "https://dev.azure.com/o/p/_git/r"),
+    ("CODECOMMIT_PASSWORD", "https://git-codecommit.us-east-1.amazonaws.com/v1/repos/r")])
+
+
 @with_a_line_break
-@pytest.mark.parametrize("name, url", [("GITHUB_TOKEN", "https://github.com/o/r"),
-                                       ("GITLAB_TOKEN", "https://gitlab.com/o/r"),
-                                       ("BITBUCKET_APP_PASSWORD", "https://bitbucket.org/o/r"),
-                                       ("AZURE_DEVOPS_PAT", "https://dev.azure.com/o/p/_git/r"),
-                                       ("CODECOMMIT_PASSWORD", "https://git-codecommit.us-east-1.amazonaws.com/v1/repos/r")])
+@every_provider
 def test_git_gets_the_token_alone(monkeypatch, name, url, value):
     monkeypatch.setenv("BITBUCKET_USERNAME", "me")
     monkeypatch.setenv("CODECOMMIT_USERNAME", "me")
@@ -100,6 +104,28 @@ def test_git_gets_the_token_alone(monkeypatch, name, url, value):
     filled = git_credential_fill(url)
     assert f"password={TOKEN}\n" in filled.stdout
     assert OLD not in filled.stderr  # git warns about a line it cannot read, and shows it
+
+
+@pytest.mark.parametrize("value", [f"{TOKEN}\nusername=deploy", f"{TOKEN}\r\nusername=deploy\r\n",
+                                   f"protocol=https\nhost=h\nusername=deploy\npassword={TOKEN}\n"])
+@every_provider
+def test_a_user_name_in_the_secret_is_kept(monkeypatch, name, url, value):
+    monkeypatch.setenv("BITBUCKET_USERNAME", "me")
+    monkeypatch.setenv("CODECOMMIT_USERNAME", "me")
+    monkeypatch.setenv(name, value)
+    assert f"username=deploy\npassword={TOKEN}\n" in git_credential_fill(url).stdout
+
+
+def test_only_a_line_break_ends_a_line(monkeypatch):
+    monkeypatch.setenv("GITLAB_TOKEN", "a\x0bb\x0cc\x85d\u2028e")
+    assert "password=a\x0bb\x0cc\x85d\u2028e\n" in git_credential_fill("https://gitlab.com/o/r").stdout
+
+
+@every_provider
+def test_a_token_in_a_repo_address_is_not_logged(monkeypatch, name, url):
+    monkeypatch.setenv(name, TOKEN)
+    manager = GitRepositoryManager(logging.getLogger("test"))
+    assert TOKEN not in manager._sanitize_url_for_logging(f"{url}?private_token={TOKEN}")
 
 
 @pytest.mark.parametrize("value", ["me\n", "me\r\nold", "me\npassword=old", "old\nusername=me"])
