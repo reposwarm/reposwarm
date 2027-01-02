@@ -16,6 +16,7 @@ import time
 # Add src directory to path to import config
 sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'src'))
 from investigator.core.config import Config
+from utils.git_secret import git_secret
 
 
 def detect_repo_type(repo_data: dict, repo_languages: dict) -> str:
@@ -79,7 +80,7 @@ def detect_repo_type(repo_data: dict, repo_languages: dict) -> str:
 
 def get_github_token() -> Optional[str]:
     """Get GitHub token from environment variables."""
-    token = os.getenv("GITHUB_TOKEN", "").strip() or os.getenv("GITHUB_ADMIN_ORG_READ_TOKEN", "").strip() or None
+    token = git_secret("GITHUB_TOKEN") or git_secret("GITHUB_ADMIN_ORG_READ_TOKEN")
     if not token:
         print("Warning: No GitHub token found in environment variables.")
         print("Set GITHUB_TOKEN or GITHUB_ADMIN_ORG_READ_TOKEN for better rate limits.")

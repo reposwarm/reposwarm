@@ -10,6 +10,7 @@ import time
 from urllib.parse import urlparse, urlunparse
 from .utils import Utils
 from utils.git_process import _GitGroups, _run_git
+from utils.git_secret import git_secret
 from utils.log_safety import without_userinfo
 
 # A clone command alone (the clone activity's job deadline may cut it shorter): under the
@@ -120,16 +121,14 @@ class GitRepositoryManager:
         self.logger = logger
         # The clone commands run in these groups (a clone job's), so its caller can kill them.
         self.git_groups = git_groups or _GitGroups()
-        # Without the line break a secret made from a file ends in: the HTTP libraries refuse a
-        # header with one, and their error text quotes the token.
-        self.github_token = (os.getenv('GITHUB_TOKEN') or '').strip() or None
-        self.codecommit_username = os.getenv('CODECOMMIT_USERNAME')
-        self.codecommit_password = os.getenv('CODECOMMIT_PASSWORD')
+        self.github_token = git_secret('GITHUB_TOKEN')
+        self.codecommit_username = git_secret('CODECOMMIT_USERNAME', 'username')
+        self.codecommit_password = git_secret('CODECOMMIT_PASSWORD')
 
-        self.gitlab_token = (os.getenv('GITLAB_TOKEN') or '').strip() or None
-        self.bitbucket_username = (os.getenv('BITBUCKET_USERNAME') or '').strip() or None
-        self.bitbucket_app_password = (os.getenv('BITBUCKET_APP_PASSWORD') or '').strip() or None
-        self.azure_devops_pat = (os.getenv('AZURE_DEVOPS_PAT') or '').strip() or None
+        self.gitlab_token = git_secret('GITLAB_TOKEN')
+        self.bitbucket_username = git_secret('BITBUCKET_USERNAME', 'username')
+        self.bitbucket_app_password = git_secret('BITBUCKET_APP_PASSWORD')
+        self.azure_devops_pat = git_secret('AZURE_DEVOPS_PAT')
         # Self-hosted GitLab / Bitbucket: the exact host that may get the token.
         self.gitlab_host = (os.getenv('GITLAB_HOST') or '').strip().lower().rstrip('.') or None
         self.bitbucket_host = (os.getenv('BITBUCKET_HOST') or '').strip().lower().rstrip('.') or None
